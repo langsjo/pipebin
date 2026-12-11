@@ -246,6 +246,7 @@ http {
       client_max_body_size 0;
       proxy_read_timeout 1h;
       proxy_send_timeout 1h;
+      client_body_timeout 1h;
       proxy_set_header Host $http_host;
       proxy_set_header X-Real-IP $remote_addr;
       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;

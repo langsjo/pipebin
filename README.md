@@ -22,6 +22,7 @@ curl https://pipe.example/ab12 > file.tar.gz
 curl -OJ https://pipe.example/ab12
 ```
 
+curl sends the request, and so prints the link, once the command has produced its first output.
 When curl's output is piped or captured instead of shown on a terminal, add `-N` to see the link
 before the upload finishes.
 
@@ -72,8 +73,9 @@ bytes, duration, status and client IP.
 ### nginx
 
 nginx must stream the request body to pipebin and speak HTTP/2 to it; with HTTP/1.1 to the upstream,
-nginx stalls or drops uploads that receive the link before the body is sent. The proxy timeouts must
-be at least the wait TTL. Run pipebin with `PIPEBIN_TRUSTED_PROXIES=127.0.0.1`.
+nginx stalls or drops uploads that receive the link before the body is sent. The proxy and client
+body timeouts must be at least the wait TTL, since an uploader can sit idle until a downloader
+arrives. Run pipebin with `PIPEBIN_TRUSTED_PROXIES=127.0.0.1`.
 
 ```nginx
 location / {
@@ -84,14 +86,18 @@ location / {
     client_max_body_size 0;
     proxy_read_timeout 1h;
     proxy_send_timeout 1h;
+    client_body_timeout 1h;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
 }
 ```
 
-On NixOS with `recommendedProxySettings = true`, put the first seven directives in the location's
-`extraConfig`; the header directives come from the recommended settings.
+On NixOS with `recommendedProxySettings = true`, set the location's `proxyPass` and put the
+directives from `proxy_http_version` to `client_body_timeout` in its `extraConfig`; the header
+directives come from the recommended settings. The location's `proxy_http_version 2` overrides the
+`1.1` that other settings may set at the server level, and HTTP/2 between clients and nginx is not
+required.
 
 ### Caddy
 

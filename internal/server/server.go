@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -337,10 +338,12 @@ func parseIP(raw string) (netip.Addr, bool) {
 func writeError(w http.ResponseWriter, r *http.Request, code int, msg string) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(msg)+1))
 	w.WriteHeader(code)
 	if r.Method != http.MethodHead {
 		_, _ = io.WriteString(w, msg+"\n")
 	}
+	drainRejectedBody(w, r)
 }
 
 type statusWriter struct {
@@ -378,4 +381,31 @@ func (sw *statusWriter) Write(p []byte) (int, error) {
 
 func (sw *statusWriter) Unwrap() http.ResponseWriter {
 	return sw.w
+}
+
+// Rejected HTTP/2 request bodies are read up to this many bytes, or for at
+// most rejectedDrainTime, after the error response.
+const (
+	maxRejectedDrain  = 1 << 20
+	rejectedDrainTime = 2 * time.Second
+)
+
+// drainRejectedBody flushes the error response and then reads the unread
+// HTTP/2 request body. Ending an HTTP/2 stream while the peer is still sending
+// makes Go reset the stream, and nginx's HTTP/2 upstream treats that reset as
+// an upstream failure and drops a response it has not forwarded yet, so the
+// client would get an empty reply instead of the status. HTTP/1.1 bodies are
+// handled by net/http.
+func drainRejectedBody(w http.ResponseWriter, r *http.Request) {
+	if r.ProtoMajor < 2 || r.Body == nil || r.Body == http.NoBody {
+		return
+	}
+	if r.Method != http.MethodPut && r.Method != http.MethodPost {
+		return
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.Flush()
+	_ = rc.SetReadDeadline(time.Now().Add(rejectedDrainTime))
+	_, _ = io.CopyN(io.Discard, r.Body, maxRejectedDrain)
+	_ = rc.SetReadDeadline(time.Time{})
 }

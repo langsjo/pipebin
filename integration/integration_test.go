@@ -450,6 +450,26 @@ func TestNginxStatusPaths(t *testing.T) {
 		if status != 503 {
 			t.Fatalf("3rd upload at max_active=2 status = %d, want 503 (body=%q)", status, body)
 		}
+
+		// A rejected body much larger than what the server drains must still
+		// reach the client as a 503 through nginx's HTTP/2 upstream.
+		big := filepath.Join(t.TempDir(), "big.bin")
+		writeRandomFile(t, big, 30<<20)
+		for i := range 5 {
+			status, _, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-T", big, st.baseURL+"/")
+			if status != 503 {
+				t.Fatalf("large file upload %d at max_active=2 status = %d, want 503 (body=%q)", i, status, body)
+			}
+			f, err := os.Open(big)
+			if err != nil {
+				t.Fatal(err)
+			}
+			status, _, body = runCurlStatus(t, ctx, f, "-k", "--http1.1", "-T", "-", st.baseURL+"/")
+			f.Close()
+			if status != 503 {
+				t.Fatalf("large stdin upload %d at max_active=2 status = %d, want 503 (body=%q)", i, status, body)
+			}
+		}
 	})
 
 	t.Run("max_memory_503", func(t *testing.T) {
