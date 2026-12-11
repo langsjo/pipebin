@@ -91,11 +91,27 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		)
 	}()
 
+	// Before writing a response, net/http reads up to 256 KiB of an unread
+	// HTTP/1 request body without a deadline of its own, so a client that
+	// declares a body and never sends it would hold the connection. Uploads
+	// clear this deadline before reading their body.
+	if r.ProtoMajor == 1 && r.ContentLength != 0 {
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(unreadBodyTimeout))
+	}
+
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodPut, http.MethodPost:
 	default:
 		sw.Header().Set("Allow", "GET, HEAD, PUT, POST")
 		writeError(sw, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	// Without a configured base URL, links and the page's shell commands embed
+	// the Host header; limiting it to hostname, IP literal and port characters
+	// keeps it inert inside those commands.
+	if s.base == "" && !validLinkHost(r.Host) {
+		writeError(sw, r, http.StatusBadRequest, "invalid host")
 		return
 	}
 
@@ -278,6 +294,19 @@ func (s *server) baseURL(r *http.Request) string {
 	return scheme + "://" + r.Host
 }
 
+func validLinkHost(host string) bool {
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case c == '.', c == '-', c == '_', c == ':', c == '[', c == ']':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (s *server) pipeLink(r *http.Request, ns, id string) string {
 	base := s.baseURL(r)
 	if ns == "" {
@@ -390,6 +419,10 @@ func (sw *statusWriter) Write(p []byte) (int, error) {
 func (sw *statusWriter) Unwrap() http.ResponseWriter {
 	return sw.w
 }
+
+// unreadBodyTimeout bounds how long an HTTP/1 request body that no handler
+// reads may take to arrive.
+var unreadBodyTimeout = 10 * time.Second
 
 // Rejected HTTP/2 request bodies are read up to this many bytes, or for at
 // most rejectedDrainTime, after the error response.

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"html"
 	"io"
 	"log/slog"
@@ -932,6 +933,7 @@ func TestSanitizeFilename(t *testing.T) {
 		{"  he\x00llo\r\nworld.txt  ", "helloworld.txt"},
 		{strings.Repeat("a", 250) + ".txt", strings.Repeat("a", 196) + ".txt"},
 		{strings.Repeat("é", 150), strings.Repeat("é", 100)},
+		{"invoice\u202efdp.exe", "invoicefdp.exe"},
 	}
 	for _, tc := range cases {
 		got := sanitizeFilename(tc.in)
@@ -1334,6 +1336,101 @@ func TestPageQuotesCommandURLs(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "curl -T- 'http://bin.test/pro$x/'") {
 		t.Fatalf("namespace URL not shell-quoted in page:\n%s", rec.Body.String())
 	}
+}
+
+func TestHostWithShellCharactersRejected(t *testing.T) {
+	store := newTestStore(t)
+	h, _ := newTestServer(t, Config{}, store)
+	for host, want := range map[string]int{
+		"x$(id).test":   http.StatusBadRequest,
+		"x'y.test":      http.StatusBadRequest,
+		"bin.test:8080": http.StatusOK,
+		"[::1]:8080":    http.StatusOK,
+		"my_host.lan":   http.StatusOK,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Errorf("Host %q: status %d, want %d", host, rec.Code, want)
+		}
+	}
+}
+
+// A request that declares a body it never sends must still get its response
+// and release the connection.
+func TestUnsentBodyDoesNotHoldConnection(t *testing.T) {
+	old := unreadBodyTimeout
+	unreadBodyTimeout = 200 * time.Millisecond
+	defer func() { unreadBodyTimeout = old }()
+
+	store := newTestStore(t)
+	h, _ := newTestServer(t, Config{}, store)
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	send := func(t *testing.T, method, target string) net.Conn {
+		t.Helper()
+		conn, err := net.Dial("tcp", ts.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		if _, err := fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: bin.test\r\nContent-Length: 10\r\n\r\n", method, target); err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+	status := func(t *testing.T, conn net.Conn) int {
+		t.Helper()
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("no response to a request with an unsent body: %v", err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	t.Run("reserve", func(t *testing.T) {
+		if got := status(t, send(t, "POST", "/?reserve&size=10")); got != http.StatusOK {
+			t.Fatalf("status %d, want 200", got)
+		}
+	})
+	t.Run("unsupported method", func(t *testing.T) {
+		if got := status(t, send(t, "DELETE", "/")); got != http.StatusMethodNotAllowed {
+			t.Fatalf("status %d, want 405", got)
+		}
+	})
+	t.Run("second upload to a started reservation", func(t *testing.T) {
+		resp, err := ts.Client().Post(ts.URL+"/?reserve&size=10", "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var res reserveResponse
+		err = json.NewDecoder(resp.Body).Decode(&res)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := "/?id=" + res.ID + "&token=" + res.Token
+		send(t, "PUT", target)
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			// Total is reported once the upload has started.
+			if p, err := store.Lookup("", res.ID); err == nil && p.Info().Total == 10 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("first upload did not start")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if got := status(t, send(t, "PUT", target)); got != http.StatusConflict {
+			t.Fatalf("status %d, want 409", got)
+		}
+	})
 }
 
 func TestHeadDoesNotAnnounceReservedSize(t *testing.T) {

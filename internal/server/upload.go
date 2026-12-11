@@ -164,6 +164,7 @@ func (s *server) handleReservedUpload(w http.ResponseWriter, r *http.Request, ns
 // uploadWithDeadlineWatch runs p.Upload while interrupting any blocked network
 // Read on r.Body if the pipe ends (e.g. TTL expiry or downloader disconnect).
 func uploadWithDeadlineWatch(r *http.Request, p *pipe.Pipe, rc *http.ResponseController, declared int64) (int64, error) {
+	_ = rc.SetReadDeadline(time.Time{})
 	uploadDone := make(chan struct{})
 	watchDone := make(chan struct{})
 	go func() {
@@ -178,8 +179,13 @@ func uploadWithDeadlineWatch(r *http.Request, p *pipe.Pipe, rc *http.ResponseCon
 	n, err := p.Upload(r.Context(), r.Body, declared)
 	close(uploadDone)
 	<-watchDone
-	if err == nil {
+	switch {
+	case err == nil:
 		_ = rc.SetReadDeadline(time.Time{})
+	case r.ProtoMajor == 1:
+		// The rest of the body is not needed. Without a deadline, net/http
+		// would wait for it before writing the error response.
+		_ = rc.SetReadDeadline(time.Now())
 	}
 	return n, err
 }
@@ -201,8 +207,9 @@ func pipeErrStatus(err error) (int, string) {
 	}
 }
 
-// sanitizeFilename strips directory components, control characters, slashes,
-// surrounding whitespace, and limits the result to 200 UTF-8 bytes.
+// sanitizeFilename strips directory components, control characters,
+// bidirectional formatting characters (which can disguise an extension),
+// slashes, surrounding whitespace, and limits the result to 200 UTF-8 bytes.
 func sanitizeFilename(raw string) string {
 	if raw == "" {
 		return ""
@@ -215,7 +222,7 @@ func sanitizeFilename(raw string) string {
 	var b strings.Builder
 	b.Grow(len(raw))
 	for _, r := range raw {
-		if r == '/' || r == '\\' || r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+		if r == '/' || r == '\\' || r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
 			continue
 		}
 		b.WriteRune(r)

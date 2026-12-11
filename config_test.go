@@ -227,6 +227,7 @@ func TestParseConfigValidationErrors(t *testing.T) {
 		{"empty listen", []string{"-listen", " "}, nil},
 		{"positional arg", []string{"extra"}, nil},
 		{"unknown flag", []string{"-upload-passwords", "secret"}, nil},
+		{"upload passwords without entries", nil, map[string]string{"PIPEBIN_UPLOAD_PASSWORDS": " , "}},
 	}
 
 	for _, tc := range cases {

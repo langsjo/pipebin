@@ -198,6 +198,9 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 	var uploadPasswords []string
 	if pwRaw, ok := lookupEnv("PIPEBIN_UPLOAD_PASSWORDS"); ok {
 		uploadPasswords = parsePasswordList(pwRaw)
+		if strings.TrimSpace(pwRaw) != "" && len(uploadPasswords) == 0 {
+			return Config{}, errors.New("PIPEBIN_UPLOAD_PASSWORDS is set but lists no passwords")
+		}
 	}
 
 	return Config{

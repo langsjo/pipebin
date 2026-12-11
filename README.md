@@ -56,7 +56,7 @@ Each option is a flag and an environment variable; the flag wins. Sizes accept b
 | Flag | Environment | Default | Meaning |
 |---|---|---|---|
 | `-listen` | `PIPEBIN_LISTEN` | `:8080` | Listen address. Plain HTTP/1.1 and h2c, or HTTP/1.1 and HTTP/2 with TLS. |
-| `-base-url` | `PIPEBIN_BASE_URL` | | Base for generated links. Without it, links use the request `Host` and the scheme (`X-Forwarded-Proto` from trusted proxies). |
+| `-base-url` | `PIPEBIN_BASE_URL` | | Base for generated links. Without it, links use the request `Host` and the scheme (`X-Forwarded-Proto` from trusted proxies), and requests whose `Host` has characters other than letters, digits and `.-_:[]` get 400. |
 | `-trusted-proxies` | `PIPEBIN_TRUSTED_PROXIES` | | Comma-separated IPs/CIDRs whose `X-Forwarded-For`/`X-Forwarded-Proto` are trusted. |
 | `-max-buffer` | `PIPEBIN_MAX_BUFFER` | `64MiB` | RAM buffer per upload; at least `4KiB`. |
 | `-max-active` | `PIPEBIN_MAX_ACTIVE` | `8` | Maximum live uploads; further uploads get `503`. |
