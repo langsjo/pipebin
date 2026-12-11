@@ -211,6 +211,7 @@ func TestParseConfigValidationErrors(t *testing.T) {
 		{"bad max buffer", []string{"-max-buffer", "12ZB"}, nil},
 		{"zero max active", []string{"-max-active", "0"}, nil},
 		{"zero max memory", []string{"-max-memory", "0"}, nil},
+		{"max buffer above max memory", []string{"-max-memory", "32MiB"}, nil},
 		{"negative max size", []string{"-max-size", "-5"}, nil},
 		{"bad wait ttl", []string{"-wait-ttl", "forever"}, nil},
 		{"nonpositive wait ttl", []string{"-wait-ttl", "0s"}, nil},

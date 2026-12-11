@@ -275,7 +275,17 @@ func (s *server) pipeLink(r *http.Request, ns, id string) string {
 	if ns == "" {
 		return base + "/" + id
 	}
-	return base + "/" + url.PathEscape(ns) + "/" + id
+	return base + "/" + escapeNS(ns) + "/" + id
+}
+
+// escapeNS escapes a namespace as one path segment. "." and ".." are escaped
+// too, since clients would otherwise resolve them as dot-segments.
+func escapeNS(ns string) string {
+	e := url.PathEscape(ns)
+	if e == "." || e == ".." {
+		e = strings.ReplaceAll(e, ".", "%2E")
+	}
+	return e
 }
 
 func (s *server) clientIP(r *http.Request) string {

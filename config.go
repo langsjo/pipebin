@@ -147,6 +147,9 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 	if maxMemory <= 0 {
 		return Config{}, fmt.Errorf("max-memory must be positive, got %d", maxMemory)
 	}
+	if maxBuffer > maxMemory {
+		return Config{}, fmt.Errorf("max-buffer (%d) must not exceed max-memory (%d)", maxBuffer, maxMemory)
+	}
 
 	maxSize, err := parseSize(maxSizeRaw)
 	if err != nil {

@@ -1276,3 +1276,75 @@ func TestUploadExactlyFillingBufferCompletes(t *testing.T) {
 		r.Close()
 	}
 }
+
+func TestReservedSizeIsNotAnnounced(t *testing.T) {
+	s := NewStore(Config{MaxBuffer: 1 << 20, MaxActive: 4, MaxMemory: 8 << 20, WaitTTL: 5 * time.Second, IDLength: 4})
+	defer s.Close()
+
+	// Known extension: Meta is ready before Upload, but the declared size
+	// must not be announced.
+	p, err := s.Create("", "foo.txt", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := p.Claim()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := r.Meta(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Total != -1 {
+		t.Fatalf("Meta.Total before Upload = %d, want -1", m.Total)
+	}
+	r.Close()
+
+	// Chunked upload into a pipe reserved with a smaller size.
+	p, err = s.Create("", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte("y"), 1000)
+	if _, err := p.Upload(context.Background(), bytes.NewReader(data), -1); err != nil {
+		t.Fatal(err)
+	}
+	r, err = p.Claim()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err = r.Meta(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Total != 1000 {
+		t.Fatalf("Meta.Total after complete chunked upload = %d, want 1000", m.Total)
+	}
+	got, err := io.ReadAll(r)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("ReadAll: %d bytes, err %v", len(got), err)
+	}
+	r.Close()
+
+	// Chunked upload still in progress: total unknown.
+	p, err = s.Create("", "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, pw := io.Pipe()
+	go p.Upload(context.Background(), pr, -1)
+	pw.Write(bytes.Repeat([]byte("z"), SniffLen+10))
+	r, err = p.Claim()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err = r.Meta(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Total != -1 {
+		t.Fatalf("Meta.Total during chunked upload = %d, want -1", m.Total)
+	}
+	pw.Close()
+	r.Close()
+}

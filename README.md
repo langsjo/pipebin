@@ -22,12 +22,13 @@ curl https://pipe.example/ab12 > file.tar.gz
 curl -OJ https://pipe.example/ab12
 ```
 
-curl sends the request, and so prints the link, once the command has produced its first output.
+curl sends the request once the command produces output, and reads the response only between
+reads of its input: if the command pauses, the link appears with its next output or when it ends.
 When curl's output is piped or captured instead of shown on a terminal, add `-N` to see the link
 before the upload finishes.
 
 The web page at `/` uploads a picked file or pasted text and shows the link before the upload
-starts. Keep the page open until the download finishes. `/<password>/` shows the same form plus
+starts. Keep the page open until it shows "done". `/<password>/` shows the same form plus
 a list of uploads in that namespace that are still waiting for a downloader.
 
 ### Behaviour
@@ -58,7 +59,7 @@ Each option is a flag and an environment variable; the flag wins. Sizes accept b
 | `-trusted-proxies` | `PIPEBIN_TRUSTED_PROXIES` | | Comma-separated IPs/CIDRs whose `X-Forwarded-For`/`X-Forwarded-Proto` are trusted. |
 | `-max-buffer` | `PIPEBIN_MAX_BUFFER` | `64MiB` | RAM buffer per upload. |
 | `-max-active` | `PIPEBIN_MAX_ACTIVE` | `8` | Maximum live uploads; further uploads get `503`. |
-| `-max-memory` | `PIPEBIN_MAX_MEMORY` | `512MiB` | Total buffer reservation across uploads; an upload whose buffer does not fit gets `503`. |
+| `-max-memory` | `PIPEBIN_MAX_MEMORY` | `512MiB` | Total buffer reservation across uploads; an upload whose buffer does not fit gets `503`. Must be at least `-max-buffer`. |
 | `-max-size` | `PIPEBIN_MAX_SIZE` | `0` | Maximum upload size; `0` is unlimited. |
 | `-wait-ttl` | `PIPEBIN_WAIT_TTL` | `10m` | Time an upload waits for a downloader. |
 | `-id-length` | `PIPEBIN_ID_LENGTH` | `4` | Minimum ID length; grows when half the IDs of that length are in use. |
@@ -103,9 +104,15 @@ required.
 
 ```caddyfile
 pipe.example {
-    reverse_proxy 127.0.0.1:8080
+    reverse_proxy 127.0.0.1:8080 {
+        flush_interval -1
+    }
 }
 ```
+
+Measured with Caddy 2.11.9: file uploads, large uploads with backpressure and early links work.
+An uploader that waited 70 s for a downloader got a truncated response (curl exit 18) although the
+download completed; the nginx setup above does not have this problem.
 
 ## Building
 

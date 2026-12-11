@@ -441,9 +441,9 @@ func (p *Pipe) Upload(ctx context.Context, r io.Reader, size int64) (int64, erro
 		p.Kill(ErrTooLarge)
 		return 0, p.Err()
 	}
-	if size >= 0 {
-		p.total = size
-	}
+	// The upload's own length replaces the size declared at Create, which
+	// may be absent or wrong for reserved pipes.
+	p.total = size
 	p.mu.Unlock()
 
 	if err := ctx.Err(); err != nil {
@@ -603,7 +603,7 @@ func (r *Reader) Meta(ctx context.Context) (Meta, error) {
 			m := Meta{
 				Name:        p.name,
 				ContentType: p.contentType,
-				Total:       p.total,
+				Total:       p.metaTotalLocked(),
 			}
 			p.mu.Unlock()
 			return m, nil
@@ -627,6 +627,15 @@ func (r *Reader) Meta(ctx context.Context) (Meta, error) {
 // Read reads buffered bytes, blocking until data arrives. Returns io.EOF after
 // the upload completed and everything was read, or the pipe's error if it was
 // killed.
+// metaTotalLocked is the size a downloader may announce. Before Upload starts
+// only the declared size is known, and it is not binding.
+func (p *Pipe) metaTotalLocked() int64 {
+	if !p.uploadStarted {
+		return -1
+	}
+	return p.total
+}
+
 func (r *Reader) Read(b []byte) (int, error) {
 	p := r.pipe
 	p.mu.Lock()

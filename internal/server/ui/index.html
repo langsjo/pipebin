@@ -172,6 +172,8 @@ curl -OJ &lt;link&gt;</pre>
     s = Math.max(0, Math.floor(s));
     return s < 60 ? s + "s" : s < 3600 ? Math.floor(s / 60) + "m" : Math.floor(s / 3600) + "h";
   }
+  // Dots are escaped so "." and ".." stay passwords instead of URL dot-segments.
+  function nsSeg(pw) { return encodeURIComponent(pw).replace(/\./g, "%2E"); }
   function safeUrl(u) { return /^(https?:)?\//.test(u || ""); }
   function copyText(text, el, btn) {
     function ok() { btn.textContent = "Copied"; setTimeout(function () { btn.textContent = "Copy"; }, 1500); }
@@ -223,9 +225,9 @@ curl -OJ &lt;link&gt;</pre>
         return setStatus("Choose a file or enter text.", true);
       }
       var body = file || new Blob([text], { type: "text/plain;charset=utf-8" });
-      var name = file ? file.name : $("name").value.trim();
+      var name = $("name").value.trim() || (file ? file.name : "");
       var pw = !ns && $("pw") ? $("pw").value : "";
-      var target = pw ? "/" + encodeURIComponent(pw) + "/" : pageBase;
+      var target = pw ? "/" + nsSeg(pw) + "/" : pageBase;
       var q = "reserve&size=" + body.size + (name ? "&name=" + encodeURIComponent(name) : "");
 
       btn.disabled = true; currentUrl = ""; res.hidden = false;

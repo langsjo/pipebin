@@ -48,6 +48,8 @@ var botUserAgents = []string{
 	"bingbot",
 	"vkshare",
 	"pinterestbot",
+	"pinterest/",
+	"nuzzel",
 	"bitlybot",
 	"zoombot",
 	"mattermost-bot",

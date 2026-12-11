@@ -1305,3 +1305,26 @@ func TestInAppBrowsersAreNotBots(t *testing.T) {
 		}
 	}
 }
+
+func TestDotNamespacesStayOneSegment(t *testing.T) {
+	store := pipe.NewStore(pipe.Config{MaxBuffer: 1 << 20, MaxActive: 4, MaxMemory: 8 << 20, WaitTTL: time.Minute, IDLength: 4})
+	defer store.Close()
+	h := New(Config{}, store, nil)
+
+	for _, tc := range []struct{ path, wantPrefix string }{
+		{"/%2E/", "http://bin.test/%2E/"},
+		{"/%2E%2E/", "http://bin.test/%2E%2E/"},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "http://bin.test"+tc.path, strings.NewReader("dots")))
+		link := strings.TrimSpace(rec.Body.String())
+		if rec.Code != http.StatusOK || !strings.HasPrefix(link, tc.wantPrefix) {
+			t.Fatalf("PUT %s: status %d link %q, want prefix %q", tc.path, rec.Code, link, tc.wantPrefix)
+		}
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, link, nil))
+		if rec.Code != http.StatusOK || rec.Body.String() != "dots" {
+			t.Fatalf("GET %s: status %d body %q", link, rec.Code, rec.Body.String())
+		}
+	}
+}

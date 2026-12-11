@@ -8,7 +8,6 @@ import (
 	"html/template"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 )
@@ -53,7 +52,7 @@ func (s *server) handlePage(w http.ResponseWriter, r *http.Request, ns string) {
 
 	nsBase := "/"
 	if ns != "" {
-		nsBase = "/" + url.PathEscape(ns) + "/"
+		nsBase = "/" + escapeNS(ns) + "/"
 	}
 
 	data := pageData{

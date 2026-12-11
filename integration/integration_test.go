@@ -114,6 +114,21 @@ func TestNginxEarlyLinkAndStreaming(t *testing.T) {
 		t.Fatalf("write part1: %v", err)
 	}
 
+	// curl reads the response only between reads of its stdin, so a link
+	// that arrives while curl is blocked on an idle stdin shows up with the
+	// next input. Trickle part2 so the link must appear while stdin is open.
+	trickleDone := make(chan error, 1)
+	go func() {
+		for off := 0; off < len(part2); off += 16 << 10 {
+			if _, err := up.stdin.Write(part2[off : off+16<<10]); err != nil {
+				trickleDone <- err
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		trickleDone <- nil
+	}()
+
 	link := readLineTimeout(t, up.stdout, 10*time.Second)
 	assertLinkPrefix(t, link, st.baseURL+"/")
 
@@ -149,7 +164,7 @@ func TestNginxEarlyLinkAndStreaming(t *testing.T) {
 	default:
 	}
 
-	if _, err := up.stdin.Write(part2); err != nil {
+	if err := <-trickleDone; err != nil {
 		t.Fatalf("write part2: %v", err)
 	}
 	if err := up.stdin.Close(); err != nil {
