@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pipebin</title>
+<link rel="icon" href="{{.Icon}}">
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #fafafa;
+  --fg: #111;
+  --muted: #666;
+  --border: #ccc;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111;
+    --fg: #eaeaea;
+    --muted: #999;
+    --border: #333;
+  }
+}
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  margin: 0 auto;
+  max-width: 42rem;
+  padding: 1.25rem 1rem 2rem;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace;
+}
+h1 { font-size: 1.15rem; margin: 0 0 0.25rem; overflow-wrap: anywhere; }
+h2 { font-size: 1rem; margin: 0 0 0.5rem; }
+p { margin: 0 0 0.75rem; }
+.muted { color: var(--muted); }
+.err { font-weight: 600; }
+pre {
+  margin: 0 0 1.25rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--border);
+  overflow-x: auto;
+  font: inherit;
+  font-size: 0.9rem;
+}
+label { display: block; margin: 0.75rem 0 0.25rem; }
+input, textarea, button {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 0;
+}
+input[type="file"], input[type="text"], input[type="password"], textarea {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  padding: 0.45rem 0.5rem;
+}
+textarea { resize: vertical; }
+button {
+  margin-top: 0.9rem;
+  padding: 0.45rem 0.9rem;
+  background: var(--fg);
+  color: var(--bg);
+  border-color: var(--fg);
+  cursor: pointer;
+}
+button.sec {
+  margin-top: 0;
+  background: transparent;
+  color: var(--fg);
+  border-color: var(--border);
+  padding: 0.25rem 0.6rem;
+}
+button:disabled { opacity: 0.45; cursor: default; }
+input:focus, textarea:focus, button:focus {
+  outline: 1px solid var(--fg);
+  outline-offset: 1px;
+}
+.section {
+  margin-top: 1.5rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+}
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+a { color: inherit; overflow-wrap: anywhere; }
+progress {
+  display: block;
+  width: 100%;
+  height: 0.65rem;
+  margin: 0.5rem 0;
+  accent-color: var(--fg);
+}
+ul { list-style: none; padding: 0; margin: 0; }
+li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.25rem 0.75rem;
+  padding: 0.35rem 0;
+  border-bottom: 1px solid var(--border);
+}
+li:last-child { border-bottom: 0; }
+.meta { color: var(--muted); white-space: nowrap; }
+</style>
+</head>
+<body data-nsbase="{{.NSBase}}" data-ns="{{.Namespace}}">
+<h1>pipebin{{if .Namespace}} / {{.Namespace}}{{end}}</h1>
+<p class="muted">HTTP pipe relay. One download per upload; data stays in RAM until downloaded or expired.</p>
+
+<pre>{{if .UploadsAllowed}}cmd | curl -T- {{.Base}}{{.NSBase}}
+{{if .Namespace}}curl -T- {{.Base}}{{.NSBase}} &lt; file
+{{else}}curl -T- {{.Base}}/&lt;password&gt; &lt; file
+{{end}}{{end}}curl &lt;link&gt; &gt; file
+curl -OJ &lt;link&gt;</pre>
+
+{{if .UploadsAllowed}}
+<form id="f">
+  <label for="file">File</label>
+  <input id="file" name="file" type="file">
+  <label for="text">Or text</label>
+  <textarea id="text" name="text" rows="6"></textarea>
+  <label for="name">Filename (optional)</label>
+  <input id="name" name="name" type="text" autocomplete="off">
+  {{if .ShowPassword}}
+  <label for="pw">Password (optional)</label>
+  <input id="pw" name="password" type="password" autocomplete="off">
+  {{end}}
+  <button id="btn" type="submit">Upload</button>
+</form>
+
+<section id="result" class="section" hidden>
+  <div id="link-row" class="row" hidden>
+    <a id="link" target="_blank" rel="noopener"></a>
+    <button id="copy" class="sec" type="button">Copy</button>
+  </div>
+  <p id="warn" class="muted" hidden>Keep this page open until the download finishes.</p>
+  <progress id="prog" max="100" value="0" hidden></progress>
+  <p id="status"></p>
+</section>
+{{else}}
+<p>Uploads are disabled here.</p>
+{{end}}
+
+{{if .Namespace}}
+<section id="waiting" class="section">
+  <h2>Waiting</h2>
+  <ul id="list"><li class="muted">nothing waiting</li></ul>
+</section>
+{{end}}
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var d = document.body.dataset, pageBase = d.nsbase || "/", ns = d.ns || "";
+  var form = $("f"), listEl = $("list");
+
+  function fmtSize(n) {
+    if (n < 1024) return n + " B";
+    var u = ["KiB", "MiB", "GiB", "TiB"], i = -1;
+    do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+    return n.toFixed(1) + " " + u[i];
+  }
+  function fmtAge(s) {
+    s = Math.max(0, Math.floor(s));
+    return s < 60 ? s + "s" : s < 3600 ? Math.floor(s / 60) + "m" : Math.floor(s / 3600) + "h";
+  }
+  function safeUrl(u) { return /^(https?:)?\//.test(u || ""); }
+  function copyText(text, el, btn) {
+    function ok() { btn.textContent = "Copied"; setTimeout(function () { btn.textContent = "Copy"; }, 1500); }
+    function fallback() {
+      var r = document.createRange(), s = window.getSelection();
+      r.selectNodeContents(el); s.removeAllRanges(); s.addRange(r);
+      try { if (document.execCommand("copy")) ok(); } catch (e) {}
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(ok, fallback);
+    else fallback();
+  }
+  function renderList(items) {
+    listEl.textContent = "";
+    if (!items.length) {
+      var empty = document.createElement("li");
+      empty.className = "muted";
+      empty.textContent = "nothing waiting";
+      return listEl.appendChild(empty);
+    }
+    items.forEach(function (it) {
+      var li = document.createElement("li"), a = document.createElement("a"), meta = document.createElement("span");
+      if (safeUrl(it.url)) a.href = it.url;
+      a.textContent = it.name || it.id;
+      meta.className = "meta";
+      meta.textContent = fmtSize(it.total >= 0 ? it.total : it.size) + " · " + fmtAge(it.age);
+      li.appendChild(a); li.appendChild(meta); listEl.appendChild(li);
+    });
+  }
+  function refreshList() {
+    if (!ns || !listEl) return;
+    fetch(pageBase + "?list", { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (items) { if (Array.isArray(items)) renderList(items); })
+      .catch(function () {});
+  }
+
+  if (form) {
+    var btn = $("btn"), res = $("result"), linkRow = $("link-row"), link = $("link");
+    var copyBtn = $("copy"), warn = $("warn"), prog = $("prog"), status = $("status"), currentUrl = "";
+    function setStatus(msg, err) { status.textContent = msg; status.className = err ? "err" : ""; }
+    function finish(msg, err) { btn.disabled = false; warn.hidden = true; setStatus(msg, err); refreshList(); }
+
+    copyBtn.addEventListener("click", function () { if (currentUrl) copyText(currentUrl, link, copyBtn); });
+    form.addEventListener("submit", function (e) {
+      e.preventDefault();
+      var file = $("file").files[0], text = $("text").value;
+      if (!file && !text) {
+        res.hidden = false; linkRow.hidden = warn.hidden = prog.hidden = true;
+        return setStatus("Choose a file or enter text.", true);
+      }
+      var body = file || new Blob([text], { type: "text/plain;charset=utf-8" });
+      var name = file ? file.name : $("name").value.trim();
+      var pw = !ns && $("pw") ? $("pw").value : "";
+      var target = pw ? "/" + encodeURIComponent(pw) + "/" : pageBase;
+      var q = "reserve&size=" + body.size + (name ? "&name=" + encodeURIComponent(name) : "");
+
+      btn.disabled = true; currentUrl = ""; res.hidden = false;
+      linkRow.hidden = warn.hidden = prog.hidden = true; prog.value = 0;
+      setStatus("reserving...");
+
+      fetch(target + "?" + q, { method: "POST" })
+        .then(function (r) {
+          return r.text().then(function (t) {
+            if (!r.ok) throw new Error(t.trim() || "reserve failed (" + r.status + ")");
+            return JSON.parse(t);
+          });
+        })
+        .then(function (info) {
+          currentUrl = info.url; link.textContent = info.url; link.removeAttribute("href");
+          if (safeUrl(info.url)) link.href = info.url;
+          linkRow.hidden = warn.hidden = prog.hidden = false;
+          setStatus("uploading — waiting for downloader / transferring (0 B / " + fmtSize(body.size) + ", 0%)");
+          refreshList();
+
+          var xhr = new XMLHttpRequest();
+          xhr.open("PUT", target + "?id=" + encodeURIComponent(info.id) + "&token=" + encodeURIComponent(info.token));
+          xhr.upload.onprogress = function (ev) {
+            var tot = ev.lengthComputable ? ev.total : body.size;
+            var pct = tot > 0 ? Math.min(100, Math.round(ev.loaded * 100 / tot)) : 0;
+            prog.value = pct;
+            setStatus("uploading — waiting for downloader / transferring (" + fmtSize(ev.loaded) + " / " + fmtSize(tot) + ", " + pct + "%)");
+          };
+          xhr.onload = function () {
+            if (xhr.status === 200) { prog.value = 100; finish("done"); }
+            else finish(xhr.responseText.trim() || "upload failed (" + xhr.status + ")", true);
+          };
+          xhr.onerror = function () { finish("upload failed or link expired", true); };
+          xhr.send(body);
+        })
+        .catch(function (err) { finish(err.message || "reserve failed", true); });
+    });
+  }
+  if (ns && listEl) { refreshList(); setInterval(refreshList, 3000); }
+})();
+</script>
+</body>
+</html>
