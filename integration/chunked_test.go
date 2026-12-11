@@ -22,7 +22,7 @@ type reserved struct {
 	Chunk int64  `json:"chunk"`
 }
 
-// insecureClient talks HTTP/1.1 to the test nginx, as browsers do on gorilla.
+// insecureClient talks HTTP/1.1 to the test nginx.
 func insecureClient() *http.Client {
 	return &http.Client{Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},

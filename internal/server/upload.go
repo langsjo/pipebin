@@ -113,7 +113,7 @@ func (s *server) reservedPipe(w http.ResponseWriter, r *http.Request, t target, 
 	}
 	reqLog.setPipe(p)
 	if subtle.ConstantTimeCompare([]byte(q.Get("token")), []byte(p.Token())) != 1 {
-		writeError(w, r, http.StatusForbidden, "bad upload token")
+		writeError(w, r, http.StatusForbidden, "invalid upload token")
 		return nil
 	}
 	return p

@@ -74,7 +74,7 @@ func (s *server) handleDownload(w http.ResponseWriter, r *http.Request, t target
 
 	pr, err := p.Claim()
 	if err != nil {
-		writePipeError(w, r, err, http.StatusBadRequest, "upload failed")
+		writePipeError(w, r, err, http.StatusBadRequest, "download failed")
 		return
 	}
 

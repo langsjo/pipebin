@@ -113,7 +113,7 @@ func (s *server) handleChunk(w http.ResponseWriter, r *http.Request, t target, q
 	}
 	cu := s.chunkUploadFor(p, total)
 	if cu.total != total {
-		writeError(w, r, http.StatusBadRequest, "total does not match the upload")
+		writeError(w, r, http.StatusBadRequest, "total size does not match upload")
 		return
 	}
 

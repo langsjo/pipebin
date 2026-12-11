@@ -13,16 +13,16 @@ import (
 )
 
 var (
-	ErrTooManyActive  = errors.New("too many active pipes")
+	ErrTooManyActive  = errors.New("too many active uploads")
 	ErrNoMemory       = errors.New("memory limit reached")
 	ErrNotFound       = errors.New("not found")
 	ErrBusy           = errors.New("transfer in progress")
 	ErrAlreadyStarted = errors.New("upload already started")
 	ErrNameTaken      = errors.New("name already in use")
 	ErrTooLarge       = errors.New("upload exceeds maximum size")
-	ErrKilled         = errors.New("pipe closed")
-	ErrExpired        = errors.New("transfer did not start within wait TTL")
-	ErrIdle           = errors.New("no data moved within idle timeout")
+	ErrKilled         = errors.New("transfer closed")
+	ErrExpired        = errors.New("timed out waiting for transfer to start")
+	ErrIdle           = errors.New("transfer timed out while idle")
 )
 
 const (

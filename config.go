@@ -54,18 +54,18 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 		dst                   *string
 		name, env, def, usage string
 	}{
-		{&listen, "listen", "PIPEBIN_LISTEN", ":8080", "address to listen on"},
-		{&baseURL, "base-url", "PIPEBIN_BASE_URL", "", "public base URL for generated links"},
+		{&listen, "listen", "PIPEBIN_LISTEN", ":8080", "listen address"},
+		{&baseURL, "base-url", "PIPEBIN_BASE_URL", "", "base URL for generated links"},
 		{&trustedRaw, "trusted-proxies", "PIPEBIN_TRUSTED_PROXIES", "", "comma-separated trusted proxy IPs or CIDRs"},
-		{&maxBufferRaw, "max-buffer", "PIPEBIN_MAX_BUFFER", "64MiB", "per-pipe RAM buffer cap"},
-		{&maxActiveRaw, "max-active", "PIPEBIN_MAX_ACTIVE", "8", "maximum concurrent pipes"},
-		{&maxMemoryRaw, "max-memory", "PIPEBIN_MAX_MEMORY", "512MiB", "maximum total reserved buffer memory"},
-		{&maxSizeRaw, "max-size", "PIPEBIN_MAX_SIZE", "0", "maximum upload size, 0 for unlimited"},
-		{&waitTTLRaw, "wait-ttl", "PIPEBIN_WAIT_TTL", "10m0s", "time for an upload and a downloader to both start"},
-		{&idleTimeoutRaw, "idle-timeout", "PIPEBIN_IDLE_TIMEOUT", "10m0s", "close a transfer when no data moves for this long, 0 to disable"},
-		{&idLengthRaw, "id-length", "PIPEBIN_ID_LENGTH", "4", "minimum generated pipe ID length"},
-		{&tlsCert, "tls-cert", "PIPEBIN_TLS_CERT", "", "path to TLS certificate PEM file"},
-		{&tlsKey, "tls-key", "PIPEBIN_TLS_KEY", "", "path to TLS private key PEM file"},
+		{&maxBufferRaw, "max-buffer", "PIPEBIN_MAX_BUFFER", "64MiB", "RAM buffer per upload, min 4KiB"},
+		{&maxActiveRaw, "max-active", "PIPEBIN_MAX_ACTIVE", "8", "maximum live uploads"},
+		{&maxMemoryRaw, "max-memory", "PIPEBIN_MAX_MEMORY", "512MiB", "maximum total buffer memory"},
+		{&maxSizeRaw, "max-size", "PIPEBIN_MAX_SIZE", "0", "maximum upload size; 0 is unlimited"},
+		{&waitTTLRaw, "wait-ttl", "PIPEBIN_WAIT_TTL", "10m0s", "time allowed for upload and downloader to start"},
+		{&idleTimeoutRaw, "idle-timeout", "PIPEBIN_IDLE_TIMEOUT", "10m0s", "close idle transfers after this duration; 0 disables"},
+		{&idLengthRaw, "id-length", "PIPEBIN_ID_LENGTH", "4", "minimum random ID length, max 32"},
+		{&tlsCert, "tls-cert", "PIPEBIN_TLS_CERT", "", "TLS certificate PEM file"},
+		{&tlsKey, "tls-key", "PIPEBIN_TLS_KEY", "", "TLS private key PEM file"},
 	}
 	for _, o := range opts {
 		fs.StringVar(o.dst, o.name, o.def, o.usage+" (env: "+o.env+")")
@@ -162,7 +162,7 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 	}
 
 	if (tlsCert == "") != (tlsKey == "") {
-		return Config{}, errors.New("tls-cert and tls-key must both be set or both be empty")
+		return Config{}, errors.New("tls-cert and tls-key must be set together")
 	}
 
 	var uploadPasswords []string
@@ -170,13 +170,13 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 		for part := range strings.SplitSeq(pwRaw, ",") {
 			if pw := strings.TrimSpace(part); pw != "" {
 				if !server.ValidPathSegment(pw) {
-					return Config{}, errors.New("PIPEBIN_UPLOAD_PASSWORDS entries may contain only letters, digits and . _ ~ - (at most 128 bytes)")
+					return Config{}, errors.New("PIPEBIN_UPLOAD_PASSWORDS entries must be 1-128 characters using letters, digits, and . _ ~ - (not . or ..)")
 				}
 				uploadPasswords = append(uploadPasswords, pw)
 			}
 		}
 		if len(uploadPasswords) == 0 {
-			return Config{}, errors.New("PIPEBIN_UPLOAD_PASSWORDS is set but lists no passwords")
+			return Config{}, errors.New("PIPEBIN_UPLOAD_PASSWORDS contains no passwords")
 		}
 	}
 
@@ -248,7 +248,7 @@ func parseSize(s string) (int64, error) {
 		i++
 	}
 	if i == 0 {
-		return 0, fmt.Errorf("missing numeric value in %q", s)
+		return 0, fmt.Errorf("missing number in %q", s)
 	}
 
 	num, err := strconv.ParseInt(s[:i], 10, 64)
@@ -261,7 +261,7 @@ func parseSize(s string) (int64, error) {
 		return 0, fmt.Errorf("unknown size suffix %q", s[i:])
 	}
 	if num > math.MaxInt64/mult {
-		return 0, fmt.Errorf("size %q overflows int64", s)
+		return 0, fmt.Errorf("size %q is too large", s)
 	}
 	return num * mult, nil
 }

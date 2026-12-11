@@ -31,7 +31,7 @@ func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
 	if err := run(cfg, logger); err != nil {
-		logger.Error("pipebin exited with error", "err", err)
+		logger.Error("exited with error", "err", err)
 		os.Exit(1)
 	}
 }
@@ -130,7 +130,7 @@ func run(cfg Config, logger *slog.Logger) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
-			logger.Warn("graceful shutdown timed out; closing active transfers", "err", err)
+			logger.Warn("shutdown timed out; closing active transfers", "err", err)
 			store.Close()
 			_ = srv.Close()
 		}

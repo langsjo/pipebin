@@ -108,7 +108,7 @@ progress::-moz-progress-bar { background: var(--fg); }
 </head>
 <body{{if .PasswordRequired}} data-pwreq="1"{{end}}>
 <h1>pipebin</h1>
-<p class="muted">HTTP pipe relay. One download per upload; data stays in RAM until downloaded or expired.</p>
+<p class="muted">One-time HTTP file relay. Data stays in RAM until downloaded or expired.</p>
 
 <pre>{{if .PasswordRequired}}cmd | curl -T- '{{.Base}}/password/'
 curl -T- '{{.Base}}/password/name' &lt; file
@@ -126,10 +126,10 @@ curl '{{.Base}}/name' &gt; file
   <textarea id="text" rows="6"></textarea>
   <label for="name">Filename (optional)</label>
   <input id="name" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
-  <p class="hint muted">Sets the link and the download name. Empty: random link.</p>
+  <p class="hint muted">Sets the link path and download name. Leave blank for a random link.</p>
   <label for="pw">Password{{if not .PasswordRequired}} (optional){{end}}</label>
   <input id="pw" type="password" autocomplete="off"{{if .PasswordRequired}} required{{end}}>
-  <p class="hint muted">Filename and password: letters, digits and . _ ~ - only. Links contain the password, so anyone with a link can upload with it.</p>
+  <p class="hint muted">Filename and password: letters, digits, and . _ ~ - only. Links include the password, so anyone with a link can also upload with it.</p>
   <button id="btn" type="submit">Upload</button>
 </form>
 
@@ -138,7 +138,7 @@ curl '{{.Base}}/name' &gt; file
     <a id="link" target="_blank" rel="noopener"></a>
     <button id="copy" class="sec" type="button">Copy</button>
   </div>
-  <p id="warn" class="muted" hidden>Keep this page open until the download finishes.</p>
+  <p id="warn" class="muted" hidden>Keep this page open until the upload finishes.</p>
   <progress id="prog" max="100" value="0" hidden></progress>
   <p id="status"></p>
 </section>
@@ -170,9 +170,9 @@ curl '{{.Base}}/name' &gt; file
     else fallback();
   }
   function errorText(code, body) {
-    if (code === 409) return "That link name is in use. Choose another filename or leave it empty.";
-    if (code === 403) return pwRequired ? "Wrong or missing password." : "Uploads are not allowed here.";
-    return body || "upload failed (" + code + ")";
+    if (code === 409) return "That link is already in use. Choose another filename or leave it blank.";
+    if (code === 403) return pwRequired ? "Wrong or missing password." : "Uploads are not allowed.";
+    return body || "Upload failed (" + code + ").";
   }
   function setStatus(msg, err) { status.textContent = msg; status.className = err ? "err" : ""; }
   function finish(msg, err) { btn.disabled = false; warn.hidden = true; setStatus(msg, err); }
@@ -187,7 +187,7 @@ curl '{{.Base}}/name' &gt; file
     function show(n, waiting) {
       var pct = body.size ? Math.floor(n * 100 / body.size) : 100;
       prog.value = pct;
-      setStatus((waiting ? "waiting for the downloader to read" : "uploading") + " (" +
+      setStatus((waiting ? "Waiting for downloader" : "Uploading") + " (" +
         fmtSize(n) + " / " + fmtSize(body.size) + ", " + pct + "%)");
     }
     function step() {
@@ -200,16 +200,16 @@ curl '{{.Base}}/name' &gt; file
         if ((xhr.status === 200 || xhr.status === 409) && st && typeof st.offset === "number") {
           if (st.offset > off) errors = 0; // failures without progress stay counted
           off = st.offset; room = st.room;
-          if (xhr.status === 200 && !probe && off === body.size) { prog.value = 100; return finish("done"); }
+          if (xhr.status === 200 && !probe && off === body.size) { prog.value = 100; return finish("Done"); }
           show(off, room < Math.min(chunk, body.size - off));
           return step();
         }
         if (xhr.status >= 502 && xhr.status <= 504) return xhr.onerror();
-        if (xhr.status === 404 || xhr.status === 410) return finish("link expired: no download started in time, or the upload was cancelled", true);
+        if (xhr.status === 404 || xhr.status === 410) return finish("Link expired: no download started in time, or the upload was cancelled.", true);
         finish(errorText(xhr.status, xhr.responseText.trim()), true);
       };
       xhr.onerror = function () {
-        if (++errors > 5) return finish("upload failed: connection lost", true);
+        if (++errors > 5) return finish("Upload failed: connection lost.", true);
         room = 0; // resync with a request without data; the last chunk may have been accepted
         setTimeout(step, 2000);
       };
@@ -226,9 +226,9 @@ curl '{{.Base}}/name' &gt; file
     var file = $("file").files[0], text = $("text").value;
     var name = $("name").value.trim(), pw = $("pw").value;
     var bad = !file && !text ? "Choose a file or enter text."
-      : name && !validSegment(name) ? "Filename: use 1-128 letters, digits and . _ ~ - (not . or ..)."
+      : name && !validSegment(name) ? "Filename must be 1-128 characters using letters, digits, and . _ ~ - (not . or ..)."
       : pwRequired && !pw ? "Enter the password."
-      : pw && !validSegment(pw) ? "Password: use 1-128 letters, digits and . _ ~ - (not . or ..)." : "";
+      : pw && !validSegment(pw) ? "Password must be 1-128 characters using letters, digits, and . _ ~ - (not . or ..)." : "";
     if (bad) {
       res.hidden = false; linkRow.hidden = warn.hidden = prog.hidden = true;
       return setStatus(bad, true);
@@ -239,7 +239,7 @@ curl '{{.Base}}/name' &gt; file
 
     btn.disabled = true; currentUrl = ""; res.hidden = false;
     linkRow.hidden = warn.hidden = prog.hidden = true; prog.value = 0;
-    setStatus("reserving...");
+    setStatus("Starting...");
 
     fetch(prefix + name + "?" + q, { method: "POST" })
       .then(function (r) {
@@ -254,7 +254,7 @@ curl '{{.Base}}/name' &gt; file
         linkRow.hidden = warn.hidden = prog.hidden = false;
         upload(prefix + (name || info.id) + "?token=" + encodeURIComponent(info.token) + "&total=" + body.size, body, info.chunk);
       })
-      .catch(function (err) { finish(err.message || "reserve failed", true); });
+      .catch(function (err) { finish(err.message || "Failed to start upload.", true); });
   });
 })();
 </script>

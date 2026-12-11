@@ -66,7 +66,7 @@ func writeNotFound(w http.ResponseWriter, r *http.Request) {
 func writeHTML(w http.ResponseWriter, r *http.Request, code int, tmpl *template.Template, data pageData) {
 	var buf bytes.Buffer
 	if err := tmpl.Execute(&buf, data); err != nil {
-		writeError(w, r, http.StatusInternalServerError, "render page")
+		writeError(w, r, http.StatusInternalServerError, "failed to render page")
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -106,7 +106,7 @@ func usageText(base string, passwordRequired bool) string {
 	if passwordRequired {
 		return fmt.Sprintf(`pipebin - in-memory HTTP pipe relay
 
-Upload (random link under the password):
+Upload with a random link:
   cmd | curl -T- %[1]s/<password>/
 
 Upload to a chosen link:
@@ -118,13 +118,13 @@ Download:
 	}
 	return fmt.Sprintf(`pipebin - in-memory HTTP pipe relay
 
-Upload (random link):
+Upload with a random link:
   cmd | curl -T- %[1]s
 
 Upload to a chosen link:
   curl -T- %[1]s/<name> < file
 
-Upload under a password (random link):
+Upload with a password (random link):
   curl -T- %[1]s/<password>/ < file
 
 Download:

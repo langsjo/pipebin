@@ -131,7 +131,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	t, ok := parseTarget(r.URL.EscapedPath())
 	if !ok {
-		writeError(sw, r, http.StatusBadRequest, "invalid path: use /, /<name>, /<password>/ or /<password>/<name>, with 1-128 letters, digits and . _ ~ - per part, other than . and ..")
+		writeError(sw, r, http.StatusBadRequest, "invalid path: use /, /<name>, /<password>/, or /<password>/<name> (1-128 characters: letters, digits, and . _ ~ -, not . or ..)")
 		return
 	}
 	reqLog.hasNS = t.ns != ""
