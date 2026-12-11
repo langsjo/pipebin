@@ -16,6 +16,7 @@ import (
 )
 
 const (
+	maxIDLength      = 32
 	defaultListen    = ":8080"
 	defaultMaxBuffer = 64 << 20
 	defaultMaxActive = 8
@@ -189,8 +190,9 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 	if err != nil {
 		return Config{}, fmt.Errorf("invalid id-length %q: %w", idLengthRaw, err)
 	}
-	if idLength <= 0 {
-		return Config{}, fmt.Errorf("id-length must be positive, got %d", idLength)
+	// Links must stay within the 128-byte path segment limit as IDs grow.
+	if idLength <= 0 || idLength > maxIDLength {
+		return Config{}, fmt.Errorf("id-length must be between 1 and %d, got %d", maxIDLength, idLength)
 	}
 
 	if (tlsCert == "") != (tlsKey == "") {

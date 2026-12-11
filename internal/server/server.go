@@ -130,7 +130,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	t, err := parseTarget(r.URL.EscapedPath())
 	if err != nil {
-		writeError(sw, r, http.StatusBadRequest, "invalid path")
+		writeError(sw, r, http.StatusBadRequest, "invalid path: use /, /<name>, /<password>/ or /<password>/<name>, with 1-128 letters, digits and . _ ~ - per part, other than . and ..")
 		return
 	}
 	reqLog.hasNS = t.ns != ""
@@ -150,6 +150,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case t.name == "":
 			// Namespaces have no page and no listing.
 			reqLog.route = "download"
+			if r.Method == http.MethodHead {
+				reqLog.route = "head"
+			}
 			writeNotFound(sw, r)
 		case r.Method == http.MethodHead:
 			reqLog.route = "head"
@@ -289,6 +292,9 @@ func (s *server) baseURL(r *http.Request) string {
 }
 
 func validLinkHost(host string) bool {
+	if host == "" {
+		return false
+	}
 	for i := 0; i < len(host); i++ {
 		c := host[i]
 		switch {
@@ -371,6 +377,7 @@ func parseIP(raw string) (netip.Addr, bool) {
 
 func writeError(w http.ResponseWriter, r *http.Request, code int, msg string) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Length", strconv.Itoa(len(msg)+1))
 	w.WriteHeader(code)

@@ -49,11 +49,9 @@ type Config struct {
 
 // Info describes a pipe for HEAD responses.
 type Info struct {
-	ID      string
 	Name    string // filename; "<id>" until the extension is known when no name was given
 	Size    int64  // bytes received so far
 	Total   int64  // total size once the upload has started and its length is known, else -1
-	Created time.Time
 	Claimed bool
 }
 
@@ -72,7 +70,7 @@ type Store struct {
 
 	mu        sync.Mutex
 	pipes     map[string]*Pipe
-	lenCounts map[int]int // live random IDs by length
+	lenCounts map[int]int // live IDs and chosen names by length
 	reserved  int64
 	closed    bool
 }
@@ -150,6 +148,12 @@ func (s *Store) create(ns, fixedID, name string, declared int64) (*Pipe, error) 
 		s.mu.Unlock()
 		return nil, ErrKilled
 	}
+	if fixedID != "" {
+		if _, exists := s.pipes[pathKey(ns, fixedID)]; exists {
+			s.mu.Unlock()
+			return nil, ErrNameTaken
+		}
+	}
 	if s.cfg.MaxActive > 0 && len(s.pipes) >= s.cfg.MaxActive {
 		s.mu.Unlock()
 		return nil, ErrTooManyActive
@@ -160,12 +164,9 @@ func (s *Store) create(ns, fixedID, name string, declared int64) (*Pipe, error) 
 	}
 
 	id := fixedID
-	if id != "" {
-		if _, exists := s.pipes[pathKey(ns, id)]; exists {
-			s.mu.Unlock()
-			return nil, ErrNameTaken
-		}
-	} else {
+	if id == "" {
+		// lenCounts includes chosen names, so at most half of the keys of
+		// length idLen are taken in any namespace and the loop ends.
 		idLen := chooseIDLength(s.cfg.IDLength, s.lenCounts)
 		for {
 			id = randomID(idLen)
@@ -181,7 +182,6 @@ func (s *Store) create(ns, fixedID, name string, declared int64) (*Pipe, error) 
 		ns:      ns,
 		random:  fixedID == "",
 		token:   randomToken(),
-		created: time.Now(),
 		cap:     bufCap,
 		maxSize: s.cfg.MaxSize,
 		hasName: name != "",
@@ -199,9 +199,7 @@ func (s *Store) create(ns, fixedID, name string, declared int64) (*Pipe, error) 
 	}
 
 	s.pipes[pathKey(ns, id)] = p
-	if p.random {
-		s.lenCounts[len(id)]++
-	}
+	s.lenCounts[len(id)]++
 	s.reserved += bufCap
 	s.mu.Unlock()
 
@@ -221,11 +219,9 @@ func (s *Store) remove(p *Pipe) {
 	s.mu.Lock()
 	if cur, ok := s.pipes[key]; ok && cur == p {
 		delete(s.pipes, key)
-		if p.random {
-			s.lenCounts[len(p.id)]--
-			if s.lenCounts[len(p.id)] == 0 {
-				delete(s.lenCounts, len(p.id))
-			}
+		s.lenCounts[len(p.id)]--
+		if s.lenCounts[len(p.id)] == 0 {
+			delete(s.lenCounts, len(p.id))
 		}
 		s.reserved -= p.cap
 	}
@@ -261,7 +257,6 @@ type Pipe struct {
 	ns      string
 	random  bool // id was generated rather than chosen by the uploader
 	token   string
-	created time.Time
 	cap     int64
 	maxSize int64
 	hasName bool
@@ -311,11 +306,9 @@ func (p *Pipe) Info() Info {
 
 func (p *Pipe) infoLocked() Info {
 	return Info{
-		ID:      p.id,
 		Name:    p.name,
 		Size:    p.received,
 		Total:   p.metaTotalLocked(),
-		Created: p.created,
 		Claimed: p.claimed,
 	}
 }

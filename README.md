@@ -49,7 +49,7 @@ Keep the page open until it shows "done".
   consume the upload.
 - Upload paths are `/`, `/<name>`, `/<password>/` and `/<password>/<name>`. A path ending in `/`
   gets a random ID; otherwise the upload path is the link. Names and passwords are 1 to 128
-  characters of letters, digits and `. _ ~ -`; other paths get `400`.
+  characters of letters, digits and `. _ ~ -`, other than `.` and `..`; other paths get `400`.
 - A chosen link that a live upload already holds gets `409`. It is free again once that upload is
   downloaded, expires or fails.
 - Links with no upload behind them, including `/<password>/`, get `404`. There is no listing.
@@ -73,9 +73,9 @@ Each option is a flag and an environment variable; the flag wins. Sizes accept b
 | `-max-size` | `PIPEBIN_MAX_SIZE` | `0` | Maximum upload size; `0` is unlimited. |
 | `-wait-ttl` | `PIPEBIN_WAIT_TTL` | `10m` | Time an upload and a downloader have to both start. |
 | `-idle-timeout` | `PIPEBIN_IDLE_TIMEOUT` | `10m` | Closes a transfer in which no data moves for this long; `0` disables it. Inputs with long silent gaps, such as `tail -f log \| curl -T- ...`, are cut unless it is raised or disabled. |
-| `-id-length` | `PIPEBIN_ID_LENGTH` | `4` | Minimum ID length; grows when half the IDs of that length are in use. |
+| `-id-length` | `PIPEBIN_ID_LENGTH` | `4` | Minimum random ID length, at most `32`; grows when half the IDs and names of that length are in use. |
 | `-tls-cert`, `-tls-key` | `PIPEBIN_TLS_CERT`, `PIPEBIN_TLS_KEY` | | Serve TLS from these PEM files. |
-| | `PIPEBIN_UPLOAD_PASSWORDS` | | Comma-separated. When set, uploads are only accepted to `/<one of these>/` and `/<one of these>/<name>`; downloads still work for anyone with a link. |
+| | `PIPEBIN_UPLOAD_PASSWORDS` | | Comma-separated. When set, uploads are only accepted to `/<one of these>/` and `/<one of these>/<name>`; downloads still work for anyone with a link. Links contain the password, so anyone with a link can also upload with it. |
 
 Logs go to stderr and contain request metadata only: method, random ID, whether a password or a
 chosen name was used, bytes, duration, status and client IP. Chosen names and passwords are not

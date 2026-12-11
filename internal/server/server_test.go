@@ -707,6 +707,7 @@ func TestUploadPasswords(t *testing.T) {
 		{http.MethodPut, "/wrong/name.txt"},
 		{http.MethodPost, "/wrong/?reserve"},
 		{http.MethodPut, "/ALPHA/"},
+		{http.MethodPut, "/wrong/abcd?token=x"},
 	} {
 		if rec := do(tc.method, tc.target); rec.Code != http.StatusForbidden {
 			t.Errorf("%s %s status = %d, want 403", tc.method, tc.target, rec.Code)
@@ -1287,6 +1288,7 @@ func TestHostWithShellCharactersRejected(t *testing.T) {
 	h, _ := newTestServer(t, Config{}, store)
 	for host, want := range map[string]int{
 		"x$(id).test":   http.StatusBadRequest,
+		"":              http.StatusBadRequest,
 		"x'y.test":      http.StatusBadRequest,
 		"bin.test:8080": http.StatusOK,
 		"[::1]:8080":    http.StatusOK,

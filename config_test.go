@@ -224,6 +224,7 @@ func TestParseConfigValidationErrors(t *testing.T) {
 		{"bad wait ttl", []string{"-wait-ttl", "forever"}, nil},
 		{"nonpositive wait ttl", []string{"-wait-ttl", "0s"}, nil},
 		{"zero id length", []string{"-id-length", "0"}, nil},
+		{"id length above maximum", []string{"-id-length", "33"}, nil},
 		{"empty listen", []string{"-listen", " "}, nil},
 		{"positional arg", []string{"extra"}, nil},
 		{"unknown flag", []string{"-upload-passwords", "secret"}, nil},

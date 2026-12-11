@@ -31,7 +31,6 @@ body {
   font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace;
 }
 h1 { font-size: 1.15rem; margin: 0 0 0.25rem; overflow-wrap: anywhere; }
-h2 { font-size: 1rem; margin: 0 0 0.5rem; }
 p { margin: 0 0 0.75rem; }
 .muted { color: var(--muted); }
 .err { font-weight: 600; }
@@ -124,7 +123,7 @@ curl '{{.Base}}/name' &gt; file
   <p class="hint muted">Sets the link and the download name. Empty: random link.</p>
   <label for="pw">Password{{if not .PasswordRequired}} (optional){{end}}</label>
   <input id="pw" type="password" autocomplete="off"{{if .PasswordRequired}} required{{end}}>
-  <p class="hint muted">Filename and password: letters, digits and . _ ~ - only.</p>
+  <p class="hint muted">Filename and password: letters, digits and . _ ~ - only. Links contain the password, so anyone with a link can upload with it.</p>
   <button id="btn" type="submit">Upload</button>
 </form>
 
@@ -178,9 +177,9 @@ curl '{{.Base}}/name' &gt; file
     var file = $("file").files[0], text = $("text").value;
     var name = $("name").value.trim(), pw = $("pw").value;
     var bad = !file && !text ? "Choose a file or enter text."
-      : name && !validSegment(name) ? "Filename: use letters, digits and . _ ~ - only."
+      : name && !validSegment(name) ? "Filename: use 1-128 letters, digits and . _ ~ - (not . or ..)."
       : pwRequired && !pw ? "Enter the password."
-      : pw && !validSegment(pw) ? "Password: use letters, digits and . _ ~ - only." : "";
+      : pw && !validSegment(pw) ? "Password: use 1-128 letters, digits and . _ ~ - (not . or ..)." : "";
     if (bad) {
       res.hidden = false; linkRow.hidden = warn.hidden = prog.hidden = true;
       return setStatus(bad, true);

@@ -744,9 +744,18 @@ func TestNamedPipes(t *testing.T) {
 		t.Fatalf("Lookup named = (%v, %v)", got, err)
 	}
 
-	// A taken path is refused; the same name elsewhere is not.
+	// A taken path is refused, even when the store is full; the same name
+	// elsewhere is not.
 	if _, err := s.CreateNamed("", "notes.txt", 5); !errors.Is(err, ErrNameTaken) {
 		t.Fatalf("second CreateNamed = %v, want ErrNameTaken", err)
+	}
+	full := NewStore(Config{MaxBuffer: 64 << 10, MaxActive: 1, MaxMemory: 1 << 20})
+	defer full.Close()
+	if _, err := full.CreateNamed("", "x", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := full.CreateNamed("", "x", 1); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("CreateNamed on a held name in a full store = %v, want ErrNameTaken", err)
 	}
 	other, err := s.CreateNamed("pw", "notes.txt", 5)
 	if err != nil {
@@ -766,19 +775,24 @@ func TestNamedPipes(t *testing.T) {
 	}
 }
 
-// Random IDs share the key space with chosen names, so a random ID never
-// lands on a live name.
+// Random IDs share the key space with chosen names: a random ID never lands
+// on a live name, and names count toward ID length growth.
 func TestRandomIDsAvoidNames(t *testing.T) {
 	s := NewStore(Config{
 		MaxBuffer: 64 << 10,
-		MaxActive: 40,
-		MaxMemory: 40 << 20,
+		MaxActive: 64,
+		MaxMemory: 64 << 20,
 		IDLength:  1,
 	})
-	defer s.Close()
+	// A Create stuck in its retry loop holds the store lock, so Close would
+	// block; skip it then so the test fails with its own message.
+	hung := false
+	defer func() {
+		if !hung {
+			s.Close()
+		}
+	}()
 
-	// Hold 17 of the 36 one-character paths by name; random IDs must use the
-	// remaining 19.
 	names := map[string]bool{}
 	for _, c := range "abcdefghijklmnopq" {
 		if _, err := s.CreateNamed("", string(c), 1); err != nil {
@@ -786,14 +800,37 @@ func TestRandomIDsAvoidNames(t *testing.T) {
 		}
 		names[string(c)] = true
 	}
-	for i := 0; i < 18; i++ {
-		p, err := s.Create("", "", 1)
-		if err != nil {
+	p, err := s.Create("", "", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.ID()) != 1 || names[p.ID()] {
+		t.Fatalf("random ID %q: want one character, not a live name", p.ID())
+	}
+
+	// With every one-character path held by a name, Create must move on to
+	// longer IDs instead of retrying forever.
+	for _, c := range "rstuvwxyz0123456789" {
+		if _, err := s.CreateNamed("", string(c), 1); err != nil && !errors.Is(err, ErrNameTaken) {
 			t.Fatal(err)
 		}
-		if len(p.ID()) == 1 && names[p.ID()] {
-			t.Fatalf("random ID %q collides with a live name", p.ID())
+	}
+	done := make(chan *Pipe, 1)
+	go func() {
+		p, err := s.Create("", "", 1)
+		if err != nil {
+			t.Error(err)
 		}
+		done <- p
+	}()
+	select {
+	case p := <-done:
+		if p != nil && len(p.ID()) < 2 {
+			t.Fatalf("random ID %q with all one-character paths held", p.ID())
+		}
+	case <-time.After(2 * time.Second):
+		hung = true
+		t.Fatal("Create did not return with all one-character paths held")
 	}
 }
 

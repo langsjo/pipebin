@@ -444,14 +444,20 @@ func startCurlStream(t *testing.T, ctx context.Context, withStdin bool, args ...
 			t.Fatalf("curl stdin pipe: %v", err)
 		}
 	}
-	stdoutPipe, err := cmd.StdoutPipe()
+	// An os.Pipe instead of StdoutPipe: Wait closes StdoutPipe's read end
+	// when curl exits, which loses output the test has not read yet.
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("curl stdout pipe: %v", err)
 	}
+	cmd.Stdout = stdoutW
 	stderrBuf := &lockedBuffer{}
 	cmd.Stderr = stderrBuf
 
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	stdoutW.Close()
+	if err != nil {
+		stdoutR.Close()
 		t.Fatalf("start curl %v: %v", args, err)
 	}
 
@@ -459,7 +465,7 @@ func startCurlStream(t *testing.T, ctx context.Context, withStdin bool, args ...
 	cs := &curlStream{
 		cmd:    cmd,
 		stdin:  stdin,
-		stdout: bufio.NewReader(stdoutPipe),
+		stdout: bufio.NewReader(stdoutR),
 		stderr: stderrBuf,
 		done:   done,
 	}
@@ -473,6 +479,7 @@ func startCurlStream(t *testing.T, ctx context.Context, withStdin bool, args ...
 			_ = stdin.Close()
 		}
 		stopProcess(cmd, done)
+		stdoutR.Close()
 	})
 
 	return cs
