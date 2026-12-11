@@ -52,7 +52,7 @@ func (s *server) handleDirectUpload(w http.ResponseWriter, r *http.Request, ns s
 	fullDuplex := rc.EnableFullDuplex() == nil
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	if r.ProtoMajor == 1 && fullDuplex {
+	if r.ProtoMajor == 1 && r.ProtoMinor >= 1 && fullDuplex {
 		w.WriteHeader(http.StatusContinue)
 	}
 	w.WriteHeader(http.StatusOK)
@@ -192,8 +192,6 @@ func pipeErrStatus(err error) (int, string) {
 		return http.StatusNotFound, err.Error()
 	case errors.Is(err, pipe.ErrBusy), errors.Is(err, pipe.ErrAlreadyStarted):
 		return http.StatusConflict, err.Error()
-	case errors.Is(err, pipe.ErrBadToken):
-		return http.StatusForbidden, err.Error()
 	case errors.Is(err, pipe.ErrTooLarge):
 		return http.StatusRequestEntityTooLarge, err.Error()
 	case errors.Is(err, pipe.ErrExpired), errors.Is(err, pipe.ErrIdle), errors.Is(err, pipe.ErrKilled):

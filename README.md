@@ -60,7 +60,7 @@ Each option is a flag and an environment variable; the flag wins. Sizes accept b
 | `-trusted-proxies` | `PIPEBIN_TRUSTED_PROXIES` | | Comma-separated IPs/CIDRs whose `X-Forwarded-For`/`X-Forwarded-Proto` are trusted. |
 | `-max-buffer` | `PIPEBIN_MAX_BUFFER` | `64MiB` | RAM buffer per upload; at least `4KiB`. |
 | `-max-active` | `PIPEBIN_MAX_ACTIVE` | `8` | Maximum live uploads; further uploads get `503`. |
-| `-max-memory` | `PIPEBIN_MAX_MEMORY` | `512MiB` | Total buffer reservation across uploads; an upload whose buffer does not fit gets `503`. Must be at least `-max-buffer`. |
+| `-max-memory` | `PIPEBIN_MAX_MEMORY` | `512MiB` | Total buffer reservation across uploads; an upload whose buffer does not fit gets `503`. Must be at least `-max-buffer`. Covers pipe buffers only, not per-connection buffers. |
 | `-max-size` | `PIPEBIN_MAX_SIZE` | `0` | Maximum upload size; `0` is unlimited. |
 | `-wait-ttl` | `PIPEBIN_WAIT_TTL` | `10m` | Time an upload and a downloader have to both start. |
 | `-idle-timeout` | `PIPEBIN_IDLE_TIMEOUT` | `10m` | Closes a transfer in which no data moves for this long; `0` disables it. Inputs with long silent gaps, such as `tail -f log \| curl -T- ...`, are cut unless it is raised or disabled. |
@@ -73,12 +73,15 @@ bytes, duration, status and client IP.
 
 ## Reverse proxy (nginx)
 
-nginx must stream the request body to pipebin and speak HTTP/2 to it; with HTTP/1.1 to the upstream,
+nginx 1.29.4 or later is required for `proxy_http_version 2`. nginx must stream the request body
+to pipebin and speak HTTP/2 to it; with HTTP/1.1 to the upstream,
 nginx stalls or drops uploads that receive the link before the body is sent. The proxy and client
 body timeouts must be at least the wait TTL and the idle timeout, since either side can sit idle
 that long. Request paths and queries carry namespace passwords and upload tokens, so the access
 log is off for this location; nginx's error log still records the request line when the upstream
-fails. Run pipebin with `PIPEBIN_TRUSTED_PROXIES=127.0.0.1`.
+fails. Run pipebin with `PIPEBIN_LISTEN=127.0.0.1:8080` so it is only reachable through nginx, and
+`PIPEBIN_TRUSTED_PROXIES=127.0.0.1`. `$host` carries no port; if nginx listens on a non-default
+port, use `$http_host` or set `PIPEBIN_BASE_URL`.
 
 ```nginx
 location / {

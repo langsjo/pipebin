@@ -124,14 +124,14 @@ curl -OJ &lt;link&gt;</pre>
 {{if .UploadsAllowed}}
 <form id="f">
   <label for="file">File</label>
-  <input id="file" name="file" type="file">
+  <input id="file" type="file">
   <label for="text">Or text</label>
-  <textarea id="text" name="text" rows="6"></textarea>
+  <textarea id="text" rows="6"></textarea>
   <label for="name">Filename (optional)</label>
-  <input id="name" name="name" type="text" autocomplete="off">
+  <input id="name" type="text" autocomplete="off">
   {{if .ShowPassword}}
   <label for="pw">Password (optional)</label>
-  <input id="pw" name="password" type="password" autocomplete="off">
+  <input id="pw" type="password" autocomplete="off">
   {{end}}
   <button id="btn" type="submit">Upload</button>
 </form>

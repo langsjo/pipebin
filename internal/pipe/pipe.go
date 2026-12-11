@@ -15,22 +15,21 @@ import (
 
 // Errors returned by Store and Pipe. The server maps them to HTTP statuses:
 // ErrTooManyActive/ErrNoMemory → 503, ErrNotFound → 404, ErrBusy → 409,
-// ErrAlreadyStarted → 409, ErrBadToken → 403, ErrTooLarge → 413.
+// ErrAlreadyStarted → 409, ErrTooLarge → 413.
 var (
 	ErrTooManyActive  = errors.New("too many active pipes")
 	ErrNoMemory       = errors.New("memory limit reached")
 	ErrNotFound       = errors.New("not found")
 	ErrBusy           = errors.New("transfer in progress")
 	ErrAlreadyStarted = errors.New("upload already started")
-	ErrBadToken       = errors.New("bad upload token")
 	ErrTooLarge       = errors.New("upload exceeds maximum size")
 	ErrKilled         = errors.New("pipe closed")
-	ErrExpired        = errors.New("no downloader within wait TTL")
+	ErrExpired        = errors.New("transfer did not start within wait TTL")
 	ErrIdle           = errors.New("no data moved within idle timeout")
 )
 
-// MinBuffer is the smallest per-pipe buffer, used when the declared size is
-// smaller than this.
+// MinBuffer is the buffer used for declared sizes below it, unless MaxBuffer
+// is smaller still.
 const MinBuffer = 64 << 10
 
 // SniffLen is the number of leading bytes used to detect the content type.
@@ -524,7 +523,7 @@ func (p *Pipe) Upload(ctx context.Context, r io.Reader, size int64) (int64, erro
 			// A full buffer still allows a one-byte read: a body that exactly
 			// fills the buffer reports io.EOF only on the following Read, and
 			// the upload must complete without waiting for a downloader.
-			if p.buf.size <= p.cap {
+			if p.buf.held() <= p.cap {
 				break
 			}
 			ch := p.notify
@@ -538,7 +537,7 @@ func (p *Pipe) Upload(ctx context.Context, r io.Reader, size int64) (int64, erro
 			}
 			p.mu.Lock()
 		}
-		avail := max(p.cap-p.buf.size, 1)
+		avail := max(p.cap-p.buf.held(), 1)
 		p.mu.Unlock()
 
 		toRead := min(avail, defaultChunkSize)
@@ -628,8 +627,8 @@ type Reader struct {
 	pipe *Pipe
 }
 
-// Meta blocks until the content type is known (SniffLen bytes buffered or
-// upload complete), the pipe is killed, or ctx ends.
+// Meta blocks until the content type is known and data has arrived (or the
+// upload completed), the pipe is killed, or ctx ends.
 func (r *Reader) Meta(ctx context.Context) (Meta, error) {
 	p := r.pipe
 	p.mu.Lock()
@@ -644,7 +643,10 @@ func (r *Reader) Meta(ctx context.Context) (Meta, error) {
 			p.mu.Unlock()
 			return Meta{}, ErrKilled
 		}
-		if p.metaReady {
+		// Headers wait for data (or an empty completed upload) even when the
+		// name already gives the type, so a reservation that never uploads
+		// or fails before its first byte still gets an error status.
+		if p.metaReady && (p.received > 0 || p.uploadDone) {
 			m := Meta{
 				Name:        p.name,
 				ContentType: p.contentType,
@@ -669,9 +671,6 @@ func (r *Reader) Meta(ctx context.Context) (Meta, error) {
 	}
 }
 
-// Read reads buffered bytes, blocking until data arrives. Returns io.EOF after
-// the upload completed and everything was read, or the pipe's error if it was
-// killed.
 // metaTotalLocked is the size a downloader may announce. Before Upload starts
 // only the declared size is known, and it is not binding.
 func (p *Pipe) metaTotalLocked() int64 {
@@ -681,6 +680,9 @@ func (p *Pipe) metaTotalLocked() int64 {
 	return p.total
 }
 
+// Read reads buffered bytes, blocking until data arrives. Returns io.EOF after
+// the upload completed and everything was read, or the pipe's error if it was
+// killed.
 func (r *Reader) Read(b []byte) (int, error) {
 	p := r.pipe
 	p.mu.Lock()

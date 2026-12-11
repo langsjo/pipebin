@@ -147,6 +147,7 @@ func (s *server) handleDownload(w http.ResponseWriter, r *http.Request, ns, id s
 	defer func() {
 		close(copyDone)
 		<-watchDone
+		_ = rc.SetWriteDeadline(time.Time{})
 		_ = pr.Close()
 	}()
 

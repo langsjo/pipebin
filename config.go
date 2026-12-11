@@ -75,7 +75,7 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 	fs.StringVar(&maxActiveFlag, "max-active", strconv.Itoa(defaultMaxActive), "maximum concurrent pipes (env: PIPEBIN_MAX_ACTIVE)")
 	fs.StringVar(&maxMemoryFlag, "max-memory", "512MiB", "maximum total reserved buffer memory (env: PIPEBIN_MAX_MEMORY)")
 	fs.StringVar(&maxSizeFlag, "max-size", "0", "maximum upload size, 0 for unlimited (env: PIPEBIN_MAX_SIZE)")
-	fs.StringVar(&waitTTLFlag, "wait-ttl", defaultWaitTTL.String(), "time to wait for a downloader before expiry (env: PIPEBIN_WAIT_TTL)")
+	fs.StringVar(&waitTTLFlag, "wait-ttl", defaultWaitTTL.String(), "time for an upload and a downloader to both start (env: PIPEBIN_WAIT_TTL)")
 	fs.StringVar(&idleTimeoutFlag, "idle-timeout", defaultIdle.String(), "close a transfer when no data moves for this long, 0 to disable (env: PIPEBIN_IDLE_TIMEOUT)")
 	fs.StringVar(&idLengthFlag, "id-length", strconv.Itoa(defaultIDLength), "minimum generated pipe ID length (env: PIPEBIN_ID_LENGTH)")
 	fs.StringVar(&tlsCertFlag, "tls-cert", "", "path to TLS certificate PEM file (env: PIPEBIN_TLS_CERT)")

@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"io"
 	"log/slog"
@@ -22,7 +23,6 @@ type Config struct {
 	BaseURL         string
 	TrustedProxies  []netip.Prefix
 	UploadPasswords []string // empty = open
-	TLS             bool     // listener is TLS (informational)
 }
 
 type server struct {
@@ -243,10 +243,12 @@ func (s *server) uploadAllowed(ns string) bool {
 	if ns == "" {
 		return false
 	}
-	nsBytes := []byte(ns)
+	// Digests keep the comparison time independent of the passwords' lengths.
+	nsSum := sha256.Sum256([]byte(ns))
 	allowed := false
 	for _, pw := range s.cfg.UploadPasswords {
-		if subtle.ConstantTimeCompare(nsBytes, []byte(pw)) == 1 {
+		pwSum := sha256.Sum256([]byte(pw))
+		if subtle.ConstantTimeCompare(nsSum[:], pwSum[:]) == 1 {
 			allowed = true
 		}
 	}

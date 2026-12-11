@@ -58,7 +58,6 @@ func run(cfg Config, logger *slog.Logger) error {
 		BaseURL:         cfg.BaseURL,
 		TrustedProxies:  cfg.TrustedProxies,
 		UploadPasswords: cfg.UploadPasswords,
-		TLS:             cfg.TLSEnabled(),
 	}, store, logger)
 
 	protocols := new(http.Protocols)

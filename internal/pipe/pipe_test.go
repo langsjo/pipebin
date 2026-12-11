@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -927,7 +928,11 @@ func TestSniffingAndNaming(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Extension resolves content type without waiting for upload bytes.
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		go p.Upload(context.Background(), pr, -1)
+		pw.Write([]byte("x"))
+		// Extension resolves content type without waiting for SniffLen bytes.
 		meta, err := r.Meta(context.Background())
 		if err != nil {
 			t.Fatalf("Meta: %v", err)
@@ -1352,28 +1357,26 @@ func TestReservedSizeIsNotAnnounced(t *testing.T) {
 	s := NewStore(Config{MaxBuffer: 1 << 20, MaxActive: 4, MaxMemory: 8 << 20, WaitTTL: 5 * time.Second, IDLength: 4})
 	defer s.Close()
 
-	// Known extension: Meta is ready before Upload, but the declared size
-	// must not be announced.
+	// Known extension: the type is known at Create, but Meta still waits
+	// for data and the declared size is not announced.
 	p, err := s.Create("", "foo.txt", 10)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if got := p.Info().Total; got != -1 {
+		t.Fatalf("Info.Total before Upload = %d, want -1", got)
 	}
 	r, err := p.Claim()
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := r.Meta(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m.Total != -1 {
-		t.Fatalf("Meta.Total before Upload = %d, want -1", m.Total)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	_, err = r.Meta(ctx)
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Meta before Upload: %v, want it to wait", err)
 	}
 	r.Close()
-
-	if got := p.Info().Total; got != -1 {
-		t.Fatalf("Info.Total before Upload = %d, want -1", got)
-	}
 
 	// Chunked upload into a pipe reserved with a smaller size.
 	p, err = s.Create("", "", 10)
@@ -1388,7 +1391,7 @@ func TestReservedSizeIsNotAnnounced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err = r.Meta(context.Background())
+	m, err := r.Meta(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1437,5 +1440,149 @@ func TestLimitArithmeticDoesNotOverflow(t *testing.T) {
 	}
 	if _, err := s.Create("", "", -1); !errors.Is(err, ErrNoMemory) {
 		t.Fatalf("second full-size reservation: %v, want ErrNoMemory", err)
+	}
+}
+
+// A named reservation that expires before its upload starts must fail Meta,
+// so the downloader gets an error status rather than a truncated 200.
+func TestNamedReservationExpiresBeforeHeaders(t *testing.T) {
+	s := NewStore(Config{MaxBuffer: 1 << 20, MaxActive: 4, MaxMemory: 4 << 20, WaitTTL: 50 * time.Millisecond, IDLength: 4})
+	defer s.Close()
+	p, err := s.Create("", "report.pdf", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := p.Claim()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := r.Meta(ctx); !errors.Is(err, ErrExpired) {
+		t.Fatalf("Meta on expired named reservation: %v, want ErrExpired", err)
+	}
+}
+
+func TestFullBufferAllocatesWithinReservation(t *testing.T) {
+	b := newChunkBuf(4096)
+	b.write(make([]byte, 4096))
+	b.write([]byte{1})
+	if b.allocated > 4097 {
+		t.Fatalf("allocated %d bytes for a 4096-byte buffer plus probe", b.allocated)
+	}
+}
+
+// A partly read head chunk keeps its read prefix allocated; refilling must
+// not push the allocation past the reservation.
+func TestPartialReadRefillStaysWithinReservation(t *testing.T) {
+	const capSize = 2 * defaultChunkSize
+	s := NewStore(Config{MaxBuffer: capSize, MaxActive: 2, MaxMemory: 4 * capSize, WaitTTL: time.Minute, IDLength: 4})
+	defer s.Close()
+	p, err := s.Create("", "", -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := p.Claim()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, pw := io.Pipe()
+	go p.Upload(context.Background(), pr, -1)
+	defer pw.Close()
+
+	allocated := func() int64 {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.buf.allocated
+	}
+	// Fill, drain half of the head chunk, then offer more than fits.
+	go pw.Write(make([]byte, 3*capSize))
+	waitFor := func(cond func() bool) {
+		deadline := time.Now().Add(2 * time.Second)
+		for !cond() {
+			if time.Now().After(deadline) {
+				t.Fatal("condition not reached")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	waitFor(func() bool { return p.Info().Size >= capSize })
+	if _, err := io.ReadFull(r, make([]byte, defaultChunkSize/2)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if got := allocated(); got > capSize+1 {
+		t.Fatalf("allocated %d bytes for a %d-byte reservation", got, capSize)
+	}
+	r.Close()
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// Draining a full buffer one head chunk at a time and letting the upload
+// refill it must not grow the number of chunks or their allocation.
+func TestRefillKeepsChunkSet(t *testing.T) {
+	for _, capSize := range []int64{4096, 2*defaultChunkSize + 100} {
+		t.Run(strconv.FormatInt(capSize, 10), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			s := NewStore(Config{MaxBuffer: capSize, MaxActive: 1, MaxMemory: capSize, WaitTTL: time.Minute, IDLength: 4})
+			defer s.Close()
+			p, err := s.Create("", "", -1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := p.Claim()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			go p.Upload(ctx, zeroReader{}, -1)
+
+			// waitFull returns the unread length of the head chunk once the
+			// buffer holds its capacity plus the probe byte.
+			waitFull := func() int {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				for p.buf.held() <= capSize {
+					ch := p.notify
+					p.mu.Unlock()
+					select {
+					case <-ch:
+					case <-ctx.Done():
+						p.mu.Lock()
+						t.Fatal(ctx.Err())
+					}
+					p.mu.Lock()
+				}
+				return len(p.buf.head.data) - p.buf.head.off
+			}
+			buf := make([]byte, capSize)
+			for range 256 {
+				n := waitFull()
+				if got, err := r.Read(buf[:n]); err != nil || got != n {
+					t.Fatalf("Read = (%d, %v), want (%d, nil)", got, err, n)
+				}
+			}
+			waitFull()
+
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			chunks := 0
+			for _, list := range []*chunk{p.buf.head, p.buf.free} {
+				for c := list; c != nil; c = c.next {
+					chunks++
+				}
+			}
+			maxChunks := int(capSize/defaultChunkSize) + 2
+			if chunks > maxChunks || p.buf.allocated > capSize+1 {
+				t.Fatalf("%d chunks, %d bytes allocated for a %d-byte buffer", chunks, p.buf.allocated, capSize)
+			}
+		})
 	}
 }
