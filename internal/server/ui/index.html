@@ -171,6 +171,44 @@ curl '{{.Base}}/name' &gt; file
   function setStatus(msg, err) { status.textContent = msg; status.className = err ? "err" : ""; }
   function finish(msg, err) { btn.disabled = false; warn.hidden = true; setStatus(msg, err); }
 
+  // Sends the body in chunks of at most `chunk` bytes, each only once the
+  // server reports room for it, so no request waits with its body unsent.
+  // While the buffer is full, an empty request with want= waits for room.
+  function upload(url, body, chunk) {
+    var off = 0, room = 0, errors = 0;
+    function show(waiting) {
+      var pct = body.size ? Math.floor(off * 100 / body.size) : 100;
+      prog.value = pct;
+      setStatus((waiting ? "waiting for the downloader to read" : "uploading") + " (" +
+        fmtSize(off) + " / " + fmtSize(body.size) + " accepted, " + pct + "%)");
+    }
+    function step() {
+      var size = Math.min(chunk, body.size - off), probe = room < size;
+      var xhr = new XMLHttpRequest();
+      xhr.open("PUT", url + "&offset=" + off + (probe ? "&want=" + size : ""));
+      xhr.onload = function () {
+        var st = null;
+        try { st = JSON.parse(xhr.responseText); } catch (e) {}
+        if ((xhr.status === 200 || xhr.status === 409) && st && typeof st.offset === "number") {
+          errors = 0; off = st.offset; room = st.room;
+          if (xhr.status === 200 && !probe && off === body.size) { prog.value = 100; return finish("done"); }
+          show(room < Math.min(chunk, body.size - off));
+          return step();
+        }
+        if (xhr.status === 503) return xhr.onerror();
+        if (xhr.status === 404 || xhr.status === 410) return finish("link expired: no download started in time, or the upload was cancelled", true);
+        finish(errorText(xhr.status, xhr.responseText.trim()), true);
+      };
+      xhr.onerror = function () {
+        if (++errors > 5) return finish("upload failed: connection lost", true);
+        setTimeout(step, 2000);
+      };
+      xhr.send(probe ? null : body.slice(off, off + size));
+    }
+    show(false);
+    step();
+  }
+
   copyBtn.addEventListener("click", function () { if (currentUrl) copyText(currentUrl, link, copyBtn); });
   form.addEventListener("submit", function (e) {
     e.preventDefault();
@@ -203,22 +241,7 @@ curl '{{.Base}}/name' &gt; file
         currentUrl = info.url; link.textContent = info.url; link.removeAttribute("href");
         if (safeUrl(info.url)) link.href = info.url;
         linkRow.hidden = warn.hidden = prog.hidden = false;
-        setStatus("uploading — waiting for downloader / transferring (0 B / " + fmtSize(body.size) + ", 0%)");
-
-        var xhr = new XMLHttpRequest();
-        xhr.open("PUT", prefix + (name || info.id) + "?token=" + encodeURIComponent(info.token));
-        xhr.upload.onprogress = function (ev) {
-          var tot = ev.lengthComputable ? ev.total : body.size;
-          var pct = tot > 0 ? Math.min(100, Math.round(ev.loaded * 100 / tot)) : 0;
-          prog.value = pct;
-          setStatus("uploading — waiting for downloader / transferring (" + fmtSize(ev.loaded) + " / " + fmtSize(tot) + ", " + pct + "%)");
-        };
-        xhr.onload = function () {
-          if (xhr.status === 200) { prog.value = 100; finish("done"); }
-          else finish(errorText(xhr.status, xhr.responseText.trim()), true);
-        };
-        xhr.onerror = function () { finish("upload failed or link expired", true); };
-        xhr.send(body);
+        upload(prefix + (name || info.id) + "?token=" + encodeURIComponent(info.token) + "&total=" + body.size, body, info.chunk);
       })
       .catch(function (err) { finish(err.message || "reserve failed", true); });
   });

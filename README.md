@@ -33,7 +33,11 @@ before the upload finishes.
 
 The web page at `/` uploads a picked file or pasted text and shows the link before the upload
 starts. Its optional filename and password fields choose the link the same way as the paths above.
-Keep the page open until it shows "done".
+It sends the data in chunks of up to 32 MiB (at most half the upload's buffer), each only once
+pipebin has room for it, because browsers abort a request whose body cannot be sent for a while
+(Firefox after 30 seconds). While the buffer is full, the page waits for room with requests that
+carry no data. Its progress counts the bytes pipebin has accepted. Keep the page open until it shows
+"done"; a page closed earlier leaves an upload that ends like a vanished uploader, below.
 
 ### Behaviour
 
@@ -45,6 +49,10 @@ Keep the page open until it shows "done".
   and a still-running uploader is disconnected. Once both are attached, a transfer in which no data
   moves for the idle timeout is closed on both sides. If the downloader disconnects mid-transfer,
   the uploader is disconnected too; there is no resume.
+- An uploader that disappears while the buffer is full goes unnoticed: its connection close is
+  queued behind data that the full buffer does not accept. The upload keeps its link until the
+  wait TTL, or the idle timeout once a downloader is attached. A downloader that starts in the
+  meantime receives the buffered data and then a transfer error, never a complete-looking file.
 - Link-preview bots (Slack, Discord, Telegram, WhatsApp, Signal, iMessage, ...) get `403` and do not
   consume the upload.
 - Upload paths are `/`, `/<name>`, `/<password>/` and `/<password>/<name>`. A path ending in `/`

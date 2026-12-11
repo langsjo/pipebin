@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"pipebin/internal/pipe"
@@ -30,6 +31,9 @@ type server struct {
 	passwords [][sha256.Size]byte
 	store     *pipe.Store
 	log       *slog.Logger
+
+	chunksMu sync.Mutex
+	chunks   map[*pipe.Pipe]*chunkUpload
 }
 
 // requestLog collects metadata for the request log line. Chosen names and
@@ -74,6 +78,7 @@ func New(cfg Config, store *pipe.Store, log *slog.Logger) http.Handler {
 		passwords: passwords,
 		store:     store,
 		log:       log,
+		chunks:    make(map[*pipe.Pipe]*chunkUpload),
 	}
 }
 
@@ -175,9 +180,13 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(sw, r, http.StatusForbidden, "upload password required")
 			return
 		}
-		if q.Has("token") {
+		switch {
+		case q.Has("token") && q.Has("offset"):
+			reqLog.route = "chunk"
+			s.handleChunk(sw, r, t, q, reqLog)
+		case q.Has("token"):
 			s.handleReservedUpload(sw, r, t, q, reqLog)
-		} else {
+		default:
 			s.handleDirectUpload(sw, r, t, reqLog)
 		}
 	}

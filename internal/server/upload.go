@@ -22,6 +22,7 @@ type reserveResponse struct {
 	ID    string `json:"id"`
 	URL   string `json:"url"`
 	Token string `json:"token"`
+	Chunk int64  `json:"chunk"` // largest body handleChunk accepts
 }
 
 func (s *server) createPipe(t target, filename string, declared int64) (*pipe.Pipe, error) {
@@ -88,6 +89,7 @@ func (s *server) handleReserve(w http.ResponseWriter, r *http.Request, t target,
 		ID:    p.ID(),
 		URL:   s.pipeLink(r, p),
 		Token: p.Token(),
+		Chunk: chunkSize(p),
 	})
 
 	w.Header().Set("Content-Type", "application/json")
@@ -96,24 +98,31 @@ func (s *server) handleReserve(w http.ResponseWriter, r *http.Request, t target,
 	_, _ = w.Write(body)
 }
 
-func (s *server) handleReservedUpload(w http.ResponseWriter, r *http.Request, t target, q url.Values, reqLog *requestLog) {
+// reservedPipe returns the reserved pipe at t if the request carries its
+// token, and otherwise writes the error response and returns nil.
+func (s *server) reservedPipe(w http.ResponseWriter, r *http.Request, t target, q url.Values, reqLog *requestLog) *pipe.Pipe {
 	if t.name == "" {
 		writeError(w, r, http.StatusBadRequest, "missing name")
-		return
+		return nil
 	}
-
 	p, err := s.store.Lookup(t.ns, t.name)
 	if err != nil {
 		writePipeError(w, r, err, http.StatusBadRequest, "upload failed")
-		return
+		return nil
 	}
 	reqLog.setPipe(p)
-
 	if subtle.ConstantTimeCompare([]byte(q.Get("token")), []byte(p.Token())) != 1 {
 		writeError(w, r, http.StatusForbidden, "bad upload token")
+		return nil
+	}
+	return p
+}
+
+func (s *server) handleReservedUpload(w http.ResponseWriter, r *http.Request, t target, q url.Values, reqLog *requestLog) {
+	p := s.reservedPipe(w, r, t, q, reqLog)
+	if p == nil {
 		return
 	}
-
 	rc := http.NewResponseController(w)
 	n, err := uploadWithDeadlineWatch(r, p, rc, max(r.ContentLength, -1))
 	reqLog.bytes = n
@@ -128,24 +137,28 @@ func (s *server) handleReservedUpload(w http.ResponseWriter, r *http.Request, t 
 	_, _ = io.WriteString(w, s.pipeLink(r, p)+"\n")
 }
 
+// interruptOnDone makes a request body read blocked on the network return
+// once p ends, by setting an immediate read deadline. stop ends the watch.
+func interruptOnDone(p *pipe.Pipe, rc *http.ResponseController) (stop func()) {
+	stopc, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-p.Done():
+			_ = rc.SetReadDeadline(time.Now())
+		case <-stopc:
+		}
+	}()
+	return func() { close(stopc); <-done }
+}
+
 // uploadWithDeadlineWatch runs p.Upload while interrupting any blocked network
 // Read on r.Body if the pipe ends (e.g. TTL expiry or downloader disconnect).
 func uploadWithDeadlineWatch(r *http.Request, p *pipe.Pipe, rc *http.ResponseController, declared int64) (int64, error) {
 	_ = rc.SetReadDeadline(time.Time{})
-	uploadDone := make(chan struct{})
-	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		select {
-		case <-p.Done():
-			_ = rc.SetReadDeadline(time.Now())
-		case <-uploadDone:
-		}
-	}()
-
+	stop := interruptOnDone(p, rc)
 	n, err := p.Upload(r.Context(), r.Body, declared)
-	close(uploadDone)
-	<-watchDone
+	stop()
 	switch {
 	case err == nil:
 		_ = rc.SetReadDeadline(time.Time{})

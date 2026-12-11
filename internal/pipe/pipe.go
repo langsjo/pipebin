@@ -272,6 +272,56 @@ func (p *Pipe) Random() bool          { return p.random }
 func (p *Pipe) Token() string         { return p.token }
 func (p *Pipe) Done() <-chan struct{} { return p.done }
 
+// Cap is the pipe's buffer reservation.
+func (p *Pipe) Cap() int64 { return p.cap }
+
+// Room is how many more bytes an Upload can take without waiting for a downloader.
+func (p *Pipe) Room() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return max(p.cap-p.buf.held(), 0)
+}
+
+// WaitRoom waits until an Upload can take n more bytes without waiting for a
+// downloader, or ctx ends, and returns the room at that point.
+func (p *Pipe) WaitRoom(ctx context.Context, n int64) (int64, error) {
+	p.mu.Lock()
+	for {
+		if err := p.closedErrLocked(); err != nil {
+			p.mu.Unlock()
+			return 0, err
+		}
+		room := max(p.cap-p.buf.held(), 0)
+		if room >= n || ctx.Err() != nil {
+			p.mu.Unlock()
+			return room, nil
+		}
+		ch := p.notify
+		p.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+		}
+		p.mu.Lock()
+	}
+}
+
+// WaitReceived waits until the upload has put n bytes into the buffer.
+func (p *Pipe) WaitReceived(n int64) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for p.received < n {
+		if err := p.closedErrLocked(); err != nil {
+			return err
+		}
+		ch := p.notify
+		p.mu.Unlock()
+		<-ch
+		p.mu.Lock()
+	}
+	return nil
+}
+
 func (p *Pipe) Info() Info {
 	p.mu.Lock()
 	defer p.mu.Unlock()
