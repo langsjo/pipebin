@@ -49,10 +49,10 @@ carry no data. Its progress counts the bytes pipebin has accepted. Keep the page
   and a still-running uploader is disconnected. Once both are attached, a transfer in which no data
   moves for the idle timeout is closed on both sides. If the downloader disconnects mid-transfer,
   the uploader is disconnected too; there is no resume.
-- An uploader that disappears while the buffer is full goes unnoticed: its connection close is
-  queued behind data that the full buffer does not accept. The upload keeps its link until the
-  wait TTL, or the idle timeout once a downloader is attached. A downloader that starts in the
-  meantime receives the buffered data and then a transfer error, never a complete-looking file.
+- An uploader that disappears while the buffer is full keeps its link until the wait TTL: its
+  connection close is queued behind data that the full buffer does not accept, and a web page
+  closed between chunks leaves no open request. A downloader that starts in the meantime receives
+  the buffered data and then a transfer error, never a complete-looking file.
 - Link-preview bots (Slack, Discord, Telegram, WhatsApp, Signal, iMessage, ...) get `403` and do not
   consume the upload.
 - Upload paths are `/`, `/<name>`, `/<password>/` and `/<password>/<name>`. A path ending in `/`

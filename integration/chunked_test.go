@@ -61,7 +61,7 @@ func TestNginxChunkedUpload(t *testing.T) {
 
 	type result struct {
 		maxBodyReq time.Duration
-		waits      int
+		maxWait    time.Duration // longest request without data after the first chunk
 		err        error
 	}
 	done := make(chan result, 1)
@@ -75,7 +75,6 @@ func TestNginxChunkedUpload(t *testing.T) {
 			var body io.Reader = http.NoBody
 			if probe {
 				u += fmt.Sprintf("&want=%d", size)
-				r.waits++
 			} else {
 				body = bytes.NewReader(data[off : off+size])
 			}
@@ -97,6 +96,8 @@ func TestNginxChunkedUpload(t *testing.T) {
 			}
 			if !probe {
 				r.maxBodyReq = max(r.maxBodyReq, time.Since(start))
+			} else if off > 0 {
+				r.maxWait = max(r.maxWait, time.Since(start))
 			}
 			off, room = s.Offset, s.Room
 			if !probe && off == int64(len(data)) {
@@ -119,11 +120,14 @@ func TestNginxChunkedUpload(t *testing.T) {
 	if got, _ := os.ReadFile(out); !bytes.Equal(got, data) {
 		t.Fatalf("downloaded %d bytes, want %d identical bytes", len(got), len(data))
 	}
-	if r.waits == 0 {
-		t.Fatal("upload never waited for room")
+	// The buffer fills at once; a request without data then stays pending
+	// until the downloader frees room.
+	if r.maxWait < 2*time.Second {
+		t.Fatalf("longest wait for room took %v, want it held until the downloader started", r.maxWait)
 	}
-	// A request carrying a body never waits for the downloader.
-	if r.maxBodyReq > 5*time.Second {
+	// A request carrying a body never waits for the downloader, which starts
+	// after 3 s.
+	if r.maxBodyReq > 2*time.Second {
 		t.Fatalf("slowest chunk took %v", r.maxBodyReq)
 	}
 }
@@ -164,5 +168,27 @@ func TestNginxAbandonedUploadFailsDownload(t *testing.T) {
 			t.Fatalf("HEAD after the failed download = %d, want 404", status)
 		}
 		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// nginx's HTTP/2 upstream may end an empty request body in a frame after the
+// headers. A reply sent before that frame arrives must still reach the client;
+// the race shows in a few of thousands of requests.
+func TestNginxRepliesToEmptyRequests(t *testing.T) {
+	t.Parallel()
+	st := startStack(t, "PIPEBIN_MAX_ACTIVE=10000", "PIPEBIN_MAX_BUFFER=64KiB", "PIPEBIN_MAX_MEMORY=4GiB", "PIPEBIN_ID_LENGTH=8")
+	c := insecureClient()
+	for i := range 1500 {
+		res := reserveVia(t, c, st.baseURL, 1)
+		req, _ := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/%s?token=%s&total=1&offset=0&want=1", st.baseURL, res.ID, res.Token), http.NoBody)
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatalf("request %d without data: %v", i, err)
+		}
+		_, err = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || err != nil {
+			t.Fatalf("request %d without data = %d, %v", i, resp.StatusCode, err)
+		}
 	}
 }

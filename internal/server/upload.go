@@ -96,6 +96,7 @@ func (s *server) handleReserve(w http.ResponseWriter, r *http.Request, t target,
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+	drainUnreadBody(w, r)
 }
 
 // reservedPipe returns the reserved pipe at t if the request carries its

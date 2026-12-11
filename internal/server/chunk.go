@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 
 	"pipebin/internal/pipe"
@@ -25,12 +26,13 @@ var chunkHold = 20 * time.Second
 
 // chunkUpload feeds a pipe's single Upload from a sequence of chunk requests.
 type chunkUpload struct {
-	sem    chan struct{} // held by the request currently writing or waiting
-	total  int64
-	offset int64 // bytes accepted; guarded by sem
-	pw     *io.PipeWriter
-	done   chan struct{} // closed when Upload returns
-	err    error         // Upload's result, set before done closes
+	sem     chan struct{} // held by the request currently writing or waiting
+	total   int64
+	offset  int64 // bytes accepted; guarded by sem
+	pw      *io.PipeWriter
+	started chan struct{} // closed when Upload first reads, after its checks pass
+	done    chan struct{} // closed when Upload returns
+	err     error         // Upload's result, set before done closes
 }
 
 type chunkState struct {
@@ -51,10 +53,15 @@ func (s *server) chunkUploadFor(p *pipe.Pipe, total int64) *chunkUpload {
 		return cu
 	}
 	pr, pw := io.Pipe()
-	cu := &chunkUpload{sem: make(chan struct{}, 1), total: total, pw: pw, done: make(chan struct{})}
+	cu := &chunkUpload{sem: make(chan struct{}, 1), total: total, pw: pw, started: make(chan struct{}), done: make(chan struct{})}
 	s.chunks[p] = cu
+	var once sync.Once
+	r := readerFunc(func(b []byte) (int, error) {
+		once.Do(func() { close(cu.started) })
+		return pr.Read(b)
+	})
 	go func() {
-		_, cu.err = p.Upload(context.Background(), pr, total)
+		_, cu.err = p.Upload(context.Background(), r, total)
 		_ = pr.CloseWithError(cmpErr(cu.err, io.ErrClosedPipe))
 		close(cu.done)
 	}()
@@ -68,6 +75,10 @@ func (s *server) chunkUploadFor(p *pipe.Pipe, total int64) *chunkUpload {
 	}()
 	return cu
 }
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(b []byte) (int, error) { return f(b) }
 
 func cmpErr(err, fallback error) error {
 	if err != nil {
@@ -96,7 +107,7 @@ func (s *server) handleChunk(w http.ResponseWriter, r *http.Request, t target, q
 	case errors.Join(err1, err2, err3) != nil || total < 0 || offset < 0 || want < 0:
 		writeError(w, r, http.StatusBadRequest, "invalid chunk parameters")
 		return
-	case n < 0 || n > chunkSize(p) || offset+n > total:
+	case n < 0 || n > chunkSize(p) || offset > total || n > total-offset:
 		writeError(w, r, http.StatusBadRequest, "invalid chunk size")
 		return
 	}
@@ -115,6 +126,12 @@ func (s *server) handleChunk(w http.ResponseWriter, r *http.Request, t target, q
 		writeError(w, r, http.StatusServiceUnavailable, "upload busy")
 		return
 	}
+	// Upload rejects a total over MaxSize or a pipe a plain upload already
+	// started before its first read; report that instead of the room.
+	select {
+	case <-cu.started:
+	case <-cu.done:
+	}
 	select {
 	case <-cu.done:
 		if cu.err != nil || cu.offset != total {
@@ -124,7 +141,7 @@ func (s *server) handleChunk(w http.ResponseWriter, r *http.Request, t target, q
 	default:
 	}
 	if offset != cu.offset {
-		writeChunkState(w, http.StatusConflict, cu.offset, p)
+		writeChunkState(w, r, http.StatusConflict, cu.offset, p)
 		return
 	}
 
@@ -138,7 +155,7 @@ func (s *server) handleChunk(w http.ResponseWriter, r *http.Request, t target, q
 		return
 	}
 	if room < n {
-		writeChunkState(w, http.StatusConflict, cu.offset, p)
+		writeChunkState(w, r, http.StatusConflict, cu.offset, p)
 		return
 	}
 
@@ -174,13 +191,14 @@ func (s *server) handleChunk(w http.ResponseWriter, r *http.Request, t target, q
 			return
 		}
 	}
-	writeChunkState(w, http.StatusOK, cu.offset, p)
+	writeChunkState(w, r, http.StatusOK, cu.offset, p)
 }
 
-func writeChunkState(w http.ResponseWriter, code int, offset int64, p *pipe.Pipe) {
+func writeChunkState(w http.ResponseWriter, r *http.Request, code int, offset int64, p *pipe.Pipe) {
 	body, _ := json.Marshal(chunkState{Offset: offset, Room: p.Room()})
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
 	_, _ = w.Write(body)
+	drainUnreadBody(w, r)
 }

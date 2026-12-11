@@ -190,17 +190,19 @@ curl '{{.Base}}/name' &gt; file
         var st = null;
         try { st = JSON.parse(xhr.responseText); } catch (e) {}
         if ((xhr.status === 200 || xhr.status === 409) && st && typeof st.offset === "number") {
-          errors = 0; off = st.offset; room = st.room;
+          if (st.offset > off) errors = 0; // failures without progress stay counted
+          off = st.offset; room = st.room;
           if (xhr.status === 200 && !probe && off === body.size) { prog.value = 100; return finish("done"); }
           show(room < Math.min(chunk, body.size - off));
           return step();
         }
-        if (xhr.status === 503) return xhr.onerror();
+        if (xhr.status >= 502 && xhr.status <= 504) return xhr.onerror();
         if (xhr.status === 404 || xhr.status === 410) return finish("link expired: no download started in time, or the upload was cancelled", true);
         finish(errorText(xhr.status, xhr.responseText.trim()), true);
       };
       xhr.onerror = function () {
         if (++errors > 5) return finish("upload failed: connection lost", true);
+        room = 0; // resync with a request without data; the last chunk may have been accepted
         setTimeout(step, 2000);
       };
       xhr.send(probe ? null : body.slice(off, off + size));

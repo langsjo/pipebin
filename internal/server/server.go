@@ -368,7 +368,7 @@ func writeError(w http.ResponseWriter, r *http.Request, code int, msg string) {
 	if r.Method != http.MethodHead {
 		_, _ = io.WriteString(w, msg+"\n")
 	}
-	drainRejectedBody(w, r)
+	drainUnreadBody(w, r)
 }
 
 type statusWriter struct {
@@ -412,20 +412,21 @@ func (sw *statusWriter) Unwrap() http.ResponseWriter {
 // reads may take to arrive.
 var unreadBodyTimeout = 10 * time.Second
 
-// Rejected HTTP/2 request bodies are read up to this many bytes, or for at
-// most rejectedDrainTime, after the error response.
+// Unread HTTP/2 request bodies are read up to this many bytes, or for at
+// most rejectedDrainTime, after the response.
 const (
 	maxRejectedDrain  = 1 << 20
 	rejectedDrainTime = 2 * time.Second
 )
 
-// drainRejectedBody flushes the error response and then reads the unread
-// HTTP/2 request body. Ending an HTTP/2 stream while the peer is still sending
+// drainUnreadBody flushes the response and then reads the rest of the
+// HTTP/2 request body, including the end of an empty one, which nginx may send
+// in a separate frame. Ending an HTTP/2 stream before the peer has ended it
 // makes Go reset the stream, and nginx's HTTP/2 upstream treats that reset as
 // an upstream failure and drops a response it has not forwarded yet, so the
 // client would get an empty reply instead of the status. HTTP/1.1 bodies are
 // handled by net/http.
-func drainRejectedBody(w http.ResponseWriter, r *http.Request) {
+func drainUnreadBody(w http.ResponseWriter, r *http.Request) {
 	if r.ProtoMajor < 2 || r.Body == nil || r.Body == http.NoBody {
 		return
 	}

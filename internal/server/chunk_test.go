@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -190,6 +191,7 @@ func TestChunkRequestValidation(t *testing.T) {
 		{base + fmt.Sprintf("&total=%d&offset=0", len(data)), make([]byte, pipe.MinBuffer/2+1), http.StatusBadRequest}, // over the chunk size
 		{fmt.Sprintf("/zzzz?token=%s&total=10&offset=0", res.Token), make([]byte, 10), http.StatusNotFound},            // no such pipe
 		{fmt.Sprintf("/?token=%s&total=10&offset=0", res.Token), nil, http.StatusBadRequest},                           // no name
+		{base + fmt.Sprintf("&total=10&offset=%d", math.MaxInt64), make([]byte, 1), http.StatusBadRequest},             // offset+size overflows
 		{base + fmt.Sprintf("&total=%d&offset=0", len(data)+1), make([]byte, 1), http.StatusOK},                        // starts the upload
 		{base + fmt.Sprintf("&total=%d&offset=1", len(data)), make([]byte, 1), http.StatusBadRequest},                  // total differs
 		{base, []byte("plain"), http.StatusConflict},                                                                   // plain upload after chunks
@@ -228,6 +230,32 @@ func TestChunkedUploadExpiresWithoutDownloader(t *testing.T) {
 	}
 	if resp, err := http.Head(res.URL); err != nil || resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("HEAD after expiry = %v %v", resp, err)
+	}
+}
+
+// A first request without data reports why the upload cannot start instead
+// of the room.
+func TestChunkProbeReportsUploadStartErrors(t *testing.T) {
+	store := newTestStore(t, func(c *pipe.Config) { c.MaxSize = 100 })
+	h, _ := newTestServer(t, Config{}, store)
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	c, _ := newChunkClient(t, ts, make([]byte, 10), store)
+	c.url = strings.Replace(c.url, "total=10", "total=101", 1)
+	if code, _, body := c.put(0, 0, 1); code != http.StatusRequestEntityTooLarge {
+		t.Errorf("probe over MaxSize = %d %s, want 413", code, body)
+	}
+
+	c, _ = newChunkClient(t, ts, make([]byte, 10), store)
+	req, _ := http.NewRequest(http.MethodPut, strings.Replace(c.url, "&total=10", "", 1), strings.NewReader("plain"))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("plain upload = %v %v", resp, err)
+	}
+	resp.Body.Close()
+	if code, _, body := c.put(0, 0, 1); code != http.StatusConflict {
+		t.Errorf("probe after a plain upload = %d %s, want 409", code, body)
 	}
 }
 
