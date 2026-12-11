@@ -44,10 +44,10 @@ type Config struct {
 // Info describes a pipe for listings and HEAD responses.
 type Info struct {
 	ID      string
-	NS      string    // namespace; "" for the root namespace
-	Name    string    // filename; "<id>" until the extension is known when no name was given
-	Size    int64     // bytes received so far
-	Total   int64     // total size if known (declared Content-Length or upload complete), else -1
+	NS      string // namespace; "" for the root namespace
+	Name    string // filename; "<id>" until the extension is known when no name was given
+	Size    int64  // bytes received so far
+	Total   int64  // total size if known (declared Content-Length or upload complete), else -1
 	Created time.Time
 	Claimed bool
 }
