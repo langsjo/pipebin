@@ -82,13 +82,14 @@ func TestParseConfigDefaults(t *testing.T) {
 	}
 
 	want := Config{
-		Listen:    ":8080",
-		MaxBuffer: 64 << 20,
-		MaxActive: 8,
-		MaxMemory: 512 << 20,
-		MaxSize:   0,
-		WaitTTL:   10 * time.Minute,
-		IDLength:  4,
+		Listen:      ":8080",
+		MaxBuffer:   64 << 20,
+		MaxActive:   8,
+		MaxMemory:   512 << 20,
+		MaxSize:     0,
+		WaitTTL:     10 * time.Minute,
+		IdleTimeout: 10 * time.Minute,
+		IDLength:    4,
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("got %+v, want %+v", cfg, want)
@@ -110,6 +111,7 @@ func TestParseConfigPrecedence(t *testing.T) {
 		"PIPEBIN_MAX_MEMORY":       "128MB",
 		"PIPEBIN_MAX_SIZE":         "1G",
 		"PIPEBIN_WAIT_TTL":         "30s",
+		"PIPEBIN_IDLE_TIMEOUT":     "0",
 		"PIPEBIN_ID_LENGTH":        "6",
 		"PIPEBIN_TLS_CERT":         "/env/cert.pem",
 		"PIPEBIN_TLS_KEY":          "/env/key.pem",
@@ -129,6 +131,7 @@ func TestParseConfigPrecedence(t *testing.T) {
 		cfg.MaxMemory != 128_000_000 ||
 		cfg.MaxSize != 1<<30 ||
 		cfg.WaitTTL != 30*time.Second ||
+		cfg.IdleTimeout != 0 ||
 		cfg.IDLength != 6 ||
 		cfg.TLSCert != "/env/cert.pem" ||
 		cfg.TLSKey != "/env/key.pem" ||
@@ -164,6 +167,7 @@ func TestParseConfigPrecedence(t *testing.T) {
 		"-max-memory", "32MiB",
 		"-max-size", "0",
 		"-wait-ttl", "2m",
+		"-idle-timeout", "90s",
 		"-id-length", "5",
 		"-tls-cert", "",
 		"-tls-key", "",
@@ -179,6 +183,7 @@ func TestParseConfigPrecedence(t *testing.T) {
 		cfg.MaxMemory != 32<<20 ||
 		cfg.MaxSize != 0 ||
 		cfg.WaitTTL != 2*time.Minute ||
+		cfg.IdleTimeout != 90*time.Second ||
 		cfg.IDLength != 5 ||
 		cfg.TLSCert != "" ||
 		cfg.TLSKey != "" ||
@@ -208,6 +213,9 @@ func TestParseConfigValidationErrors(t *testing.T) {
 		{"bad trusted proxy", []string{"-trusted-proxies", "not-an-ip"}, nil},
 		{"empty trusted proxy item", []string{"-trusted-proxies", "127.0.0.1,"}, nil},
 		{"zero max buffer", []string{"-max-buffer", "0"}, nil},
+		{"max buffer below sniff-safe minimum", []string{"-max-buffer", "4095"}, nil},
+		{"negative idle timeout", []string{"-idle-timeout", "-1s"}, nil},
+		{"bad idle timeout", []string{"-idle-timeout", "never"}, nil},
 		{"bad max buffer", []string{"-max-buffer", "12ZB"}, nil},
 		{"zero max active", []string{"-max-active", "0"}, nil},
 		{"zero max memory", []string{"-max-memory", "0"}, nil},

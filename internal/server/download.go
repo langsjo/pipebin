@@ -10,6 +10,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"pipebin/internal/pipe"
@@ -123,7 +124,12 @@ func (s *server) handleDownload(w http.ResponseWriter, r *http.Request, ns, id s
 	}
 
 	// Close the reader on client disconnect so a blocked Meta or Read unblocks
-	// and kills the pipe immediately.
+	// and kills the pipe immediately. When the pipe is killed (idle timeout,
+	// uploader failure) while the body streams, interrupt a Write blocked on a
+	// client that stopped reading; before that, the error status must still
+	// be writable.
+	rc := http.NewResponseController(w)
+	var streaming atomic.Bool
 	copyDone := make(chan struct{})
 	watchDone := make(chan struct{})
 	go func() {
@@ -131,6 +137,10 @@ func (s *server) handleDownload(w http.ResponseWriter, r *http.Request, ns, id s
 		select {
 		case <-r.Context().Done():
 			_ = pr.Close()
+		case <-p.Done():
+			if streaming.Load() {
+				_ = rc.SetWriteDeadline(time.Now())
+			}
 		case <-copyDone:
 		}
 	}()
@@ -147,7 +157,7 @@ func (s *server) handleDownload(w http.ResponseWriter, r *http.Request, ns, id s
 		switch {
 		case errors.Is(err, pipe.ErrTooLarge):
 			code, msg = http.StatusRequestEntityTooLarge, err.Error()
-		case errors.Is(err, pipe.ErrExpired), errors.Is(err, pipe.ErrKilled):
+		case errors.Is(err, pipe.ErrExpired), errors.Is(err, pipe.ErrIdle), errors.Is(err, pipe.ErrKilled):
 			code, msg = http.StatusGone, err.Error()
 		case errors.Is(err, pipe.ErrNotFound):
 			code, msg = http.StatusNotFound, err.Error()
@@ -161,9 +171,8 @@ func (s *server) handleDownload(w http.ResponseWriter, r *http.Request, ns, id s
 		name = p.ID()
 	}
 	setDownloadHeaders(w.Header(), name, meta.ContentType, meta.Total)
+	streaming.Store(true)
 	w.WriteHeader(http.StatusOK)
-
-	rc := http.NewResponseController(w)
 	_ = rc.Flush()
 
 	buf := make([]byte, 32*1024)

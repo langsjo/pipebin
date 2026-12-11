@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -974,6 +976,19 @@ func TestDirectPlaintextAndTLSHTTP2(t *testing.T) {
 		if _, err := up.stdin.Write(part1); err != nil {
 			t.Fatal(err)
 		}
+		// curl reads the response only between stdin reads; trickle part2 so
+		// the link must appear while stdin is still open.
+		trickleDone := make(chan error, 1)
+		go func() {
+			for off := 0; off < len(part2); off += 1024 {
+				if _, err := up.stdin.Write(part2[off:min(off+1024, len(part2))]); err != nil {
+					trickleDone <- err
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			trickleDone <- nil
+		}()
 		link := readLineTimeout(t, up.stdout, 10*time.Second)
 		assertLinkPrefix(t, link, base+"/")
 
@@ -982,7 +997,7 @@ func TestDirectPlaintextAndTLSHTTP2(t *testing.T) {
 			t.Fatalf("direct stdin upload exited before stdin closed: %v\nstderr: %s", up.waitErr, up.stderr.String())
 		default:
 		}
-		if _, err := up.stdin.Write(part2); err != nil {
+		if err := <-trickleDone; err != nil {
 			t.Fatal(err)
 		}
 		if err := up.stdin.Close(); err != nil {
@@ -1154,4 +1169,71 @@ func startCurlStdinAndGetLink(t *testing.T, ctx context.Context, url string) (*c
 			return up, "", nil
 		}
 	}
+}
+
+func TestNginxIdleAndExpiryRelease(t *testing.T) {
+	t.Parallel()
+
+	// A pipe that expires while its downloader waits for data must still
+	// answer that downloader with 410 through nginx.
+	t.Run("expired_reservation_410", func(t *testing.T) {
+		t.Parallel()
+		st := startStack(t, "PIPEBIN_WAIT_TTL=1s")
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		status, _, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-X", "POST", st.baseURL+"/?reserve")
+		if status != 200 {
+			t.Fatalf("reserve status = %d (body=%q)", status, body)
+		}
+		var res struct{ URL string }
+		if err := json.Unmarshal(body, &res); err != nil {
+			t.Fatal(err)
+		}
+		status, _, body = runCurlStatus(t, ctx, nil, "-k", "--http1.1", res.URL)
+		if status != 410 {
+			t.Fatalf("GET on expired reservation status = %d, want 410 (body=%q)", status, body)
+		}
+	})
+
+	// A downloader that stops reading is cut by the idle timeout: its
+	// handler returns and the slot is released.
+	t.Run("stalled_downloader_released", func(t *testing.T) {
+		t.Parallel()
+		st := startStack(t, "PIPEBIN_IDLE_TIMEOUT=1s", "PIPEBIN_MAX_BUFFER=32MiB", "PIPEBIN_MAX_MEMORY=32MiB")
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+
+		in := filepath.Join(t.TempDir(), "in.bin")
+		writeRandomFile(t, in, 32<<20)
+		status, _, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-T", in, st.baseURL+"/")
+		if status != 200 {
+			t.Fatalf("upload status = %d (body=%q)", status, body)
+		}
+		link, err := url.Parse(strings.TrimSpace(string(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		conn, err := tls.Dial("tcp", link.Host, &tls.Config{InsecureSkipVerify: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\n\r\n", link.Path, link.Host); err != nil {
+			t.Fatal(err)
+		}
+
+		deadline := time.Now().Add(15 * time.Second)
+		for !strings.Contains(st.pipebin.stderr.String(), "route=download") {
+			if time.Now().After(deadline) {
+				t.Fatal("download handler still running 15 s after the idle timeout")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		status, _, body = runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-X", "POST", st.baseURL+"/?reserve")
+		if status != 200 {
+			t.Fatalf("reserve after idle kill status = %d (body=%q)", status, body)
+		}
+	})
 }

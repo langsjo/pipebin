@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -312,14 +313,10 @@ func TestTTLExpiryAfterCompletedUpload(t *testing.T) {
 	}
 }
 
-func TestClaimStopsTTL(t *testing.T) {
-	s := NewStore(Config{
-		MaxBuffer: 1 << 20,
-		MaxActive: 4,
-		MaxMemory: 1 << 20,
-		WaitTTL:   40 * time.Millisecond,
-		IDLength:  4,
-	})
+// A claim alone must not stop the WaitTTL: a reservation that is never
+// uploaded to would otherwise hold its slot while the downloader waits.
+func TestClaimWithoutUploadStillExpires(t *testing.T) {
+	s := NewStore(Config{MaxBuffer: 1 << 20, MaxActive: 4, MaxMemory: 4 << 20, WaitTTL: 40 * time.Millisecond, IDLength: 4})
 	defer s.Close()
 
 	p, err := s.Create("", "", -1)
@@ -330,23 +327,97 @@ func TestClaimStopsTTL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Claim: %v", err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := r.Meta(ctx); !errors.Is(err, ErrExpired) {
+		t.Fatalf("Meta on claimed, never-uploaded pipe: %v, want ErrExpired", err)
+	}
+	if active, reserved := s.Stats(); active != 0 || reserved != 0 {
+		t.Fatalf("Stats after expiry = %d, %d; want 0, 0", active, reserved)
+	}
+}
+
+func TestClaimAndUploadStopTTL(t *testing.T) {
+	s := NewStore(Config{MaxBuffer: 1 << 20, MaxActive: 4, MaxMemory: 4 << 20, WaitTTL: 40 * time.Millisecond, IDLength: 4})
+	defer s.Close()
+
+	p, err := s.Create("", "", -1)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	r, err := p.Claim()
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
+	}
+	pr, pw := io.Pipe()
+	go p.Upload(context.Background(), pr, -1)
+	pw.Write([]byte("early "))
 
 	time.Sleep(100 * time.Millisecond)
-
 	if err := p.Err(); err != nil {
-		t.Fatalf("claimed pipe expired: %v", err)
+		t.Fatalf("running transfer expired: %v", err)
 	}
-	if _, err := p.Upload(context.Background(), strings.NewReader("late data"), -1); err != nil {
-		t.Fatalf("Upload after WaitTTL on claimed pipe: %v", err)
-	}
+	pw.Write([]byte("late data"))
+	pw.Close()
 	got, err := io.ReadAll(r)
+	if err != nil || string(got) != "early late data" {
+		t.Fatalf("ReadAll = %q, %v", got, err)
+	}
+	r.Close()
+}
+
+func TestIdleTimeoutKillsStalledTransfer(t *testing.T) {
+	s := NewStore(Config{MaxBuffer: 1 << 20, MaxActive: 4, MaxMemory: 4 << 20, WaitTTL: time.Minute, IdleTimeout: 80 * time.Millisecond, IDLength: 4})
+	defer s.Close()
+
+	p, err := s.Create("", "", -1)
 	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
+		t.Fatalf("Create: %v", err)
 	}
-	if string(got) != "late data" {
-		t.Fatalf("got %q, want %q", got, "late data")
+	r, err := p.Claim()
+	if err != nil {
+		t.Fatalf("Claim: %v", err)
 	}
-	_ = r.Close()
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	upErr := make(chan error, 1)
+	go func() {
+		_, err := p.Upload(context.Background(), pr, -1)
+		upErr <- err
+	}()
+
+	// Data moving more often than the idle timeout keeps the transfer alive.
+	buf := make([]byte, 64)
+	for range 5 {
+		pw.Write([]byte("tick"))
+		if _, err := r.Read(buf); err != nil {
+			t.Fatalf("Read while active: %v", err)
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if err := p.Err(); err != nil {
+		t.Fatalf("active transfer killed: %v", err)
+	}
+
+	// No data at all: the pipe is killed and released.
+	select {
+	case <-p.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled transfer not killed")
+	}
+	if !errors.Is(p.Err(), ErrIdle) {
+		t.Fatalf("Err = %v, want ErrIdle", p.Err())
+	}
+	if _, err := r.Read(buf); !errors.Is(err, ErrIdle) {
+		t.Fatalf("Read after idle kill: %v, want ErrIdle", err)
+	}
+	pw.Write([]byte("x")) // unblocks the uploader's pending Read
+	if err := <-upErr; !errors.Is(err, ErrIdle) {
+		t.Fatalf("Upload after idle kill: %v, want ErrIdle", err)
+	}
+	if active, reserved := s.Stats(); active != 0 || reserved != 0 {
+		t.Fatalf("Stats after idle kill = %d, %d; want 0, 0", active, reserved)
+	}
 }
 
 func TestSecondClaimReturnsErrBusy(t *testing.T) {
@@ -1300,6 +1371,10 @@ func TestReservedSizeIsNotAnnounced(t *testing.T) {
 	}
 	r.Close()
 
+	if got := p.Info().Total; got != -1 {
+		t.Fatalf("Info.Total before Upload = %d, want -1", got)
+	}
+
 	// Chunked upload into a pipe reserved with a smaller size.
 	p, err = s.Create("", "", 10)
 	if err != nil {
@@ -1347,4 +1422,20 @@ func TestReservedSizeIsNotAnnounced(t *testing.T) {
 	}
 	pw.Close()
 	r.Close()
+}
+
+func TestLimitArithmeticDoesNotOverflow(t *testing.T) {
+	s := NewStore(Config{MaxBuffer: math.MaxInt64, MaxActive: 4, MaxMemory: math.MaxInt64, MaxSize: math.MaxInt64, WaitTTL: time.Minute, IDLength: 4})
+	defer s.Close()
+
+	p, err := s.Create("", "", -1)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := p.Upload(context.Background(), strings.NewReader("small"), -1); err != nil {
+		t.Fatalf("Upload with MaxSize=MaxInt64: %v", err)
+	}
+	if _, err := s.Create("", "", -1); !errors.Is(err, ErrNoMemory) {
+		t.Fatalf("second full-size reservation: %v, want ErrNoMemory", err)
+	}
 }

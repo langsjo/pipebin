@@ -115,8 +115,8 @@ li:last-child { border-bottom: 0; }
 <h1>pipebin{{if .Namespace}} / {{.Namespace}}{{end}}</h1>
 <p class="muted">HTTP pipe relay. One download per upload; data stays in RAM until downloaded or expired.</p>
 
-<pre>{{if .UploadsAllowed}}cmd | curl -T- {{.Base}}{{.NSBase}}
-{{if .Namespace}}curl -T- {{.Base}}{{.NSBase}} &lt; file
+<pre>{{if .UploadsAllowed}}cmd | curl -T- '{{.Base}}{{.NSBase}}'
+{{if .Namespace}}curl -T- '{{.Base}}{{.NSBase}}' &lt; file
 {{else}}curl -T- {{.Base}}/&lt;password&gt; &lt; file
 {{end}}{{end}}curl &lt;link&gt; &gt; file
 curl -OJ &lt;link&gt;</pre>
@@ -172,8 +172,6 @@ curl -OJ &lt;link&gt;</pre>
     s = Math.max(0, Math.floor(s));
     return s < 60 ? s + "s" : s < 3600 ? Math.floor(s / 60) + "m" : Math.floor(s / 3600) + "h";
   }
-  // Dots are escaped so "." and ".." stay passwords instead of URL dot-segments.
-  function nsSeg(pw) { return encodeURIComponent(pw).replace(/\./g, "%2E"); }
   function safeUrl(u) { return /^(https?:)?\//.test(u || ""); }
   function copyText(text, el, btn) {
     function ok() { btn.textContent = "Copied"; setTimeout(function () { btn.textContent = "Copy"; }, 1500); }
@@ -220,14 +218,15 @@ curl -OJ &lt;link&gt;</pre>
     form.addEventListener("submit", function (e) {
       e.preventDefault();
       var file = $("file").files[0], text = $("text").value;
-      if (!file && !text) {
+      var pw = !ns && $("pw") ? $("pw").value : "";
+      var bad = !file && !text ? "Choose a file or enter text." : pw === "." || pw === ".." ? "Invalid password." : "";
+      if (bad) {
         res.hidden = false; linkRow.hidden = warn.hidden = prog.hidden = true;
-        return setStatus("Choose a file or enter text.", true);
+        return setStatus(bad, true);
       }
       var body = file || new Blob([text], { type: "text/plain;charset=utf-8" });
       var name = $("name").value.trim() || (file ? file.name : "");
-      var pw = !ns && $("pw") ? $("pw").value : "";
-      var target = pw ? "/" + nsSeg(pw) + "/" : pageBase;
+      var target = pw ? "/" + encodeURIComponent(pw) + "/" : pageBase;
       var q = "reserve&size=" + body.size + (name ? "&name=" + encodeURIComponent(name) : "");
 
       btn.disabled = true; currentUrl = ""; res.hidden = false;

@@ -9,6 +9,7 @@ import (
 	"html"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -1306,25 +1307,90 @@ func TestInAppBrowsersAreNotBots(t *testing.T) {
 	}
 }
 
-func TestDotNamespacesStayOneSegment(t *testing.T) {
-	store := pipe.NewStore(pipe.Config{MaxBuffer: 1 << 20, MaxActive: 4, MaxMemory: 8 << 20, WaitTTL: time.Minute, IDLength: 4})
+func TestDotNamespacesRejected(t *testing.T) {
+	store := newTestStore(t)
+	h, _ := newTestServer(t, Config{}, store)
+	for _, path := range []string{"/%2E/", "/%2e%2E", "/%2E%2E/?reserve"} {
+		for _, method := range []string{http.MethodPut, http.MethodPost, http.MethodGet} {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(method, "http://bin.test"+path, strings.NewReader("dots")))
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("%s %s: status %d, want 400", method, path, rec.Code)
+			}
+		}
+	}
+	if active, _ := store.Stats(); active != 0 {
+		t.Fatalf("dot namespaces created %d pipes", active)
+	}
+}
+
+func TestPageQuotesCommandURLs(t *testing.T) {
+	store := newTestStore(t)
+	h, _ := newTestServer(t, Config{}, store)
+	req := httptest.NewRequest(http.MethodGet, "http://bin.test/pro$x/", nil)
+	req.Header.Set("Accept", "text/html")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), "curl -T- 'http://bin.test/pro$x/'") {
+		t.Fatalf("namespace URL not shell-quoted in page:\n%s", rec.Body.String())
+	}
+}
+
+func TestHeadDoesNotAnnounceReservedSize(t *testing.T) {
+	store := newTestStore(t)
+	h, _ := newTestServer(t, Config{}, store)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://bin.test/?reserve&size=42", nil))
+	var res reserveResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, res.URL, nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Length") == "42" {
+		t.Fatalf("HEAD before upload: status %d Content-Length %q", rec.Code, rec.Header().Get("Content-Length"))
+	}
+}
+
+// A downloader that stops reading must not keep its handler blocked in a
+// write after the idle timeout has killed the pipe.
+func TestIdleKillInterruptsStalledDownload(t *testing.T) {
+	const size = 32 << 20
+	store := pipe.NewStore(pipe.Config{MaxBuffer: size, MaxActive: 4, MaxMemory: 2 * size, WaitTTL: time.Minute, IdleTimeout: 300 * time.Millisecond, IDLength: 4})
 	defer store.Close()
 	h := New(Config{}, store, nil)
+	dlDone := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			defer close(dlDone)
+		}
+		h.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
 
-	for _, tc := range []struct{ path, wantPrefix string }{
-		{"/%2E/", "http://bin.test/%2E/"},
-		{"/%2E%2E/", "http://bin.test/%2E%2E/"},
-	} {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "http://bin.test"+tc.path, strings.NewReader("dots")))
-		link := strings.TrimSpace(rec.Body.String())
-		if rec.Code != http.StatusOK || !strings.HasPrefix(link, tc.wantPrefix) {
-			t.Fatalf("PUT %s: status %d link %q, want prefix %q", tc.path, rec.Code, link, tc.wantPrefix)
-		}
-		rec = httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, link, nil))
-		if rec.Code != http.StatusOK || rec.Body.String() != "dots" {
-			t.Fatalf("GET %s: status %d body %q", link, rec.Code, rec.Body.String())
-		}
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/", bytes.NewReader(make([]byte, size)))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	link, err := url.Parse(strings.TrimSpace(string(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "GET "+link.Path+" HTTP/1.1\r\nHost: bin.test\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-dlDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("download handler still blocked after the idle timeout killed the pipe")
 	}
 }

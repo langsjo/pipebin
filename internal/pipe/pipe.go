@@ -26,6 +26,7 @@ var (
 	ErrTooLarge       = errors.New("upload exceeds maximum size")
 	ErrKilled         = errors.New("pipe closed")
 	ErrExpired        = errors.New("no downloader within wait TTL")
+	ErrIdle           = errors.New("no data moved within idle timeout")
 )
 
 // MinBuffer is the smallest per-pipe buffer, used when the declared size is
@@ -41,8 +42,11 @@ type Config struct {
 	MaxActive int           // maximum live pipes (reserved, uploading, waiting or transferring)
 	MaxMemory int64         // sum of all pipe buffer reservations
 	MaxSize   int64         // maximum upload size in bytes; 0 = unlimited
-	WaitTTL   time.Duration // time from Create until a downloader must Claim
-	IDLength  int           // minimum ID length; grows automatically when crowded
+	WaitTTL   time.Duration // time from Create until both a downloader and an upload must have started
+	// IdleTimeout kills a transfer that has both sides attached when no bytes
+	// move for this long; 0 disables it.
+	IdleTimeout time.Duration
+	IDLength    int // minimum ID length; grows automatically when crowded
 }
 
 // Info describes a pipe for listings and HEAD responses.
@@ -51,7 +55,7 @@ type Info struct {
 	NS      string // namespace; "" for the root namespace
 	Name    string // filename; "<id>" until the extension is known when no name was given
 	Size    int64  // bytes received so far
-	Total   int64  // total size if known (declared Content-Length or upload complete), else -1
+	Total   int64  // total size once the upload has started and its length is known, else -1
 	Created time.Time
 	Claimed bool
 }
@@ -112,8 +116,8 @@ func (s *Store) Close() {
 // sniffed content). declared is the expected size or -1 when unknown; it sets
 // the buffer reservation to min(MaxBuffer, max(declared, MinBuffer)), or
 // MaxBuffer when unknown. Returns ErrTooManyActive, ErrNoMemory or ErrTooLarge
-// (declared > MaxSize). The WaitTTL timer starts here: if no downloader claims
-// the pipe in time it is killed with ErrExpired.
+// (declared > MaxSize). The WaitTTL timer starts here: if the pipe has not
+// been both claimed and uploaded to in time, it is killed with ErrExpired.
 func (s *Store) Create(ns, name string, declared int64) (*Pipe, error) {
 	if declared >= 0 && s.cfg.MaxSize > 0 && declared > s.cfg.MaxSize {
 		return nil, ErrTooLarge
@@ -135,7 +139,7 @@ func (s *Store) Create(ns, name string, declared int64) (*Pipe, error) {
 		s.mu.Unlock()
 		return nil, ErrTooManyActive
 	}
-	if s.cfg.MaxMemory > 0 && s.reserved+bufCap > s.cfg.MaxMemory {
+	if s.cfg.MaxMemory > 0 && bufCap > s.cfg.MaxMemory-s.reserved {
 		s.mu.Unlock()
 		return nil, ErrNoMemory
 	}
@@ -180,7 +184,7 @@ func (s *Store) Create(ns, name string, declared int64) (*Pipe, error) {
 
 	if s.cfg.WaitTTL > 0 {
 		p.mu.Lock()
-		if !p.claimed && !p.removed {
+		if !(p.claimed && p.uploadStarted) && !p.removed {
 			p.timer = time.AfterFunc(s.cfg.WaitTTL, p.expire)
 		}
 		p.mu.Unlock()
@@ -278,6 +282,8 @@ type Pipe struct {
 	total         int64
 	buf           chunkBuf
 	timer         *time.Timer
+	idleTimer     *time.Timer
+	lastActive    time.Time
 	uploadStarted bool
 	uploadDone    bool
 	claimed       bool
@@ -307,7 +313,7 @@ func (p *Pipe) infoLocked() Info {
 		NS:      p.ns,
 		Name:    p.name,
 		Size:    p.received,
-		Total:   p.total,
+		Total:   p.metaTotalLocked(),
 		Created: p.created,
 		Claimed: p.claimed,
 	}
@@ -356,21 +362,62 @@ func (p *Pipe) finishLocked(err error) {
 		p.timer.Stop()
 		p.timer = nil
 	}
+	if p.idleTimer != nil {
+		p.idleTimer.Stop()
+		p.idleTimer = nil
+	}
 	p.buf.reset()
 	p.sniff = nil
 	p.broadcastLocked()
 }
 
-// expire runs from the WaitTTL timer. Checking p.claimed and killing under the
-// same lock ensures a timer that fired concurrently with Claim cannot kill a
-// claimed pipe.
+// expire runs from the WaitTTL timer. Checking the transfer state and killing
+// under the same lock ensures a timer that fired concurrently with Claim or
+// Upload cannot kill a running transfer.
 func (p *Pipe) expire() {
 	p.mu.Lock()
-	if p.claimed || p.removed {
+	if (p.claimed && p.uploadStarted) || p.removed {
 		p.mu.Unlock()
 		return
 	}
 	p.finishLocked(ErrExpired)
+	p.mu.Unlock()
+
+	p.store.remove(p)
+	p.doneOnce.Do(func() { close(p.done) })
+}
+
+// startTransferLocked replaces the WaitTTL timer with the idle timer once
+// both a downloader and an upload are attached. A claim alone must not stop
+// the WaitTTL: a reservation that is never uploaded to would hold its slot
+// for as long as the downloader stays connected.
+func (p *Pipe) startTransferLocked() {
+	if !p.claimed || !p.uploadStarted {
+		return
+	}
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+	if idle := p.store.cfg.IdleTimeout; idle > 0 && p.idleTimer == nil {
+		p.lastActive = time.Now()
+		p.idleTimer = time.AfterFunc(idle, p.checkIdle)
+	}
+}
+
+func (p *Pipe) checkIdle() {
+	p.mu.Lock()
+	if p.removed {
+		p.mu.Unlock()
+		return
+	}
+	idle := p.store.cfg.IdleTimeout
+	if since := time.Since(p.lastActive); since < idle {
+		p.idleTimer.Reset(idle - since)
+		p.mu.Unlock()
+		return
+	}
+	p.finishLocked(ErrIdle)
 	p.mu.Unlock()
 
 	p.store.remove(p)
@@ -444,6 +491,7 @@ func (p *Pipe) Upload(ctx context.Context, r io.Reader, size int64) (int64, erro
 	// The upload's own length replaces the size declared at Create, which
 	// may be absent or wrong for reserved pipes.
 	p.total = size
+	p.startTransferLocked()
 	p.mu.Unlock()
 
 	if err := ctx.Err(); err != nil {
@@ -496,9 +544,8 @@ func (p *Pipe) Upload(ctx context.Context, r io.Reader, size int64) (int64, erro
 		toRead := min(avail, defaultChunkSize)
 		if p.maxSize > 0 {
 			// Read at most one byte past MaxSize so an oversize stream is caught immediately.
-			limit := (p.maxSize - written) + 1
-			if limit < toRead {
-				toRead = limit
+			if rest := p.maxSize - written; rest < toRead {
+				toRead = rest + 1
 			}
 		}
 
@@ -537,6 +584,7 @@ func (p *Pipe) Upload(ctx context.Context, r io.Reader, size int64) (int64, erro
 		if n > 0 {
 			data := scratch[:n]
 			p.buf.write(data)
+			p.lastActive = time.Now()
 			written += int64(n)
 			p.received += int64(n)
 			p.feedSniffLocked(data)
@@ -557,8 +605,8 @@ func (p *Pipe) Upload(ctx context.Context, r io.Reader, size int64) (int64, erro
 }
 
 // Claim attaches the single downloader. Returns ErrBusy if a downloader is
-// already attached and ErrNotFound if the pipe is gone. Claiming stops the
-// WaitTTL timer.
+// already attached and ErrNotFound if the pipe is gone. The WaitTTL timer
+// stops once the pipe is claimed and its upload has started.
 func (p *Pipe) Claim() (*Reader, error) {
 	p.mu.Lock()
 	if p.removed {
@@ -570,10 +618,7 @@ func (p *Pipe) Claim() (*Reader, error) {
 		return nil, ErrBusy
 	}
 	p.claimed = true
-	if p.timer != nil {
-		p.timer.Stop()
-		p.timer = nil
-	}
+	p.startTransferLocked()
 	p.mu.Unlock()
 	return &Reader{pipe: p}, nil
 }
@@ -656,6 +701,7 @@ func (r *Reader) Read(b []byte) (int, error) {
 				return 0, nil
 			}
 			n := p.buf.read(b)
+			p.lastActive = time.Now()
 			p.broadcastLocked()
 			p.mu.Unlock()
 			return n, nil

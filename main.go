@@ -44,12 +44,13 @@ func main() {
 
 func run(cfg Config, logger *slog.Logger) error {
 	store := pipe.NewStore(pipe.Config{
-		MaxBuffer: cfg.MaxBuffer,
-		MaxActive: cfg.MaxActive,
-		MaxMemory: cfg.MaxMemory,
-		MaxSize:   cfg.MaxSize,
-		WaitTTL:   cfg.WaitTTL,
-		IDLength:  cfg.IDLength,
+		MaxBuffer:   cfg.MaxBuffer,
+		MaxActive:   cfg.MaxActive,
+		MaxMemory:   cfg.MaxMemory,
+		MaxSize:     cfg.MaxSize,
+		WaitTTL:     cfg.WaitTTL,
+		IdleTimeout: cfg.IdleTimeout,
+		IDLength:    cfg.IDLength,
 	})
 	defer store.Close()
 
@@ -74,6 +75,13 @@ func run(cfg Config, logger *slog.Logger) error {
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+	}
+	// An HTTP/2 stream's write deadline only queues a reset. When the peer
+	// stops reading, the socket write stalls and the reset is never sent;
+	// closing a connection whose writes stall for the idle timeout releases
+	// such a download.
+	if cfg.IdleTimeout > 0 {
+		srv.HTTP2 = &http.HTTP2Config{WriteByteTimeout: cfg.IdleTimeout}
 	}
 
 	if cfg.TLSEnabled() {
@@ -100,6 +108,7 @@ func run(cfg Config, logger *slog.Logger) error {
 		"max_memory", cfg.MaxMemory,
 		"max_size", cfg.MaxSize,
 		"wait_ttl", cfg.WaitTTL,
+		"idle_timeout", cfg.IdleTimeout,
 		"id_length", cfg.IDLength,
 	)
 

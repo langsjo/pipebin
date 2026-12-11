@@ -104,6 +104,12 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(sw, r, http.StatusBadRequest, "invalid path")
 		return
 	}
+	// Clients and proxies resolve "." and ".." (also as %2E) as dot-segments,
+	// so they cannot be namespaces.
+	if len(segs) > 0 && (segs[0] == "." || segs[0] == "..") {
+		writeError(sw, r, http.StatusBadRequest, "invalid password")
+		return
+	}
 	q := r.URL.Query()
 
 	switch r.Method {
@@ -275,17 +281,7 @@ func (s *server) pipeLink(r *http.Request, ns, id string) string {
 	if ns == "" {
 		return base + "/" + id
 	}
-	return base + "/" + escapeNS(ns) + "/" + id
-}
-
-// escapeNS escapes a namespace as one path segment. "." and ".." are escaped
-// too, since clients would otherwise resolve them as dot-segments.
-func escapeNS(ns string) string {
-	e := url.PathEscape(ns)
-	if e == "." || e == ".." {
-		e = strings.ReplaceAll(e, ".", "%2E")
-	}
-	return e
+	return base + "/" + url.PathEscape(ns) + "/" + id
 }
 
 func (s *server) clientIP(r *http.Request) string {

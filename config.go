@@ -20,7 +20,11 @@ const (
 	defaultMaxMemory = 512 << 20
 	defaultMaxSize   = 0
 	defaultWaitTTL   = 10 * time.Minute
-	defaultIDLength  = 4
+	defaultIdle      = 10 * time.Minute
+	// minMaxBuffer keeps the per-pipe buffer above the 512-byte content-type
+	// sniff window; a smaller buffer would block uploads that never fill it.
+	minMaxBuffer    = 4 << 10
+	defaultIDLength = 4
 )
 
 // Config holds the parsed runtime configuration for pipebin.
@@ -33,6 +37,7 @@ type Config struct {
 	MaxMemory       int64
 	MaxSize         int64
 	WaitTTL         time.Duration
+	IdleTimeout     time.Duration
 	IDLength        int
 	TLSCert         string
 	TLSKey          string
@@ -57,6 +62,7 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 		maxMemoryFlag      string
 		maxSizeFlag        string
 		waitTTLFlag        string
+		idleTimeoutFlag    string
 		idLengthFlag       string
 		tlsCertFlag        string
 		tlsKeyFlag         string
@@ -70,6 +76,7 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 	fs.StringVar(&maxMemoryFlag, "max-memory", "512MiB", "maximum total reserved buffer memory (env: PIPEBIN_MAX_MEMORY)")
 	fs.StringVar(&maxSizeFlag, "max-size", "0", "maximum upload size, 0 for unlimited (env: PIPEBIN_MAX_SIZE)")
 	fs.StringVar(&waitTTLFlag, "wait-ttl", defaultWaitTTL.String(), "time to wait for a downloader before expiry (env: PIPEBIN_WAIT_TTL)")
+	fs.StringVar(&idleTimeoutFlag, "idle-timeout", defaultIdle.String(), "close a transfer when no data moves for this long, 0 to disable (env: PIPEBIN_IDLE_TIMEOUT)")
 	fs.StringVar(&idLengthFlag, "id-length", strconv.Itoa(defaultIDLength), "minimum generated pipe ID length (env: PIPEBIN_ID_LENGTH)")
 	fs.StringVar(&tlsCertFlag, "tls-cert", "", "path to TLS certificate PEM file (env: PIPEBIN_TLS_CERT)")
 	fs.StringVar(&tlsKeyFlag, "tls-key", "", "path to TLS private key PEM file (env: PIPEBIN_TLS_KEY)")
@@ -104,6 +111,7 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 	maxMemoryRaw := resolve("max-memory", maxMemoryFlag, "PIPEBIN_MAX_MEMORY", "512MiB")
 	maxSizeRaw := resolve("max-size", maxSizeFlag, "PIPEBIN_MAX_SIZE", "0")
 	waitTTLRaw := resolve("wait-ttl", waitTTLFlag, "PIPEBIN_WAIT_TTL", defaultWaitTTL.String())
+	idleTimeoutRaw := resolve("idle-timeout", idleTimeoutFlag, "PIPEBIN_IDLE_TIMEOUT", defaultIdle.String())
 	idLengthRaw := resolve("id-length", idLengthFlag, "PIPEBIN_ID_LENGTH", strconv.Itoa(defaultIDLength))
 	tlsCert := resolve("tls-cert", tlsCertFlag, "PIPEBIN_TLS_CERT", "")
 	tlsKey := resolve("tls-key", tlsKeyFlag, "PIPEBIN_TLS_KEY", "")
@@ -128,8 +136,8 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 	if err != nil {
 		return Config{}, fmt.Errorf("invalid max-buffer %q: %w", maxBufferRaw, err)
 	}
-	if maxBuffer <= 0 {
-		return Config{}, fmt.Errorf("max-buffer must be positive, got %d", maxBuffer)
+	if maxBuffer < minMaxBuffer {
+		return Config{}, fmt.Errorf("max-buffer must be at least %d, got %d", minMaxBuffer, maxBuffer)
 	}
 
 	maxActive, err := strconv.Atoi(strings.TrimSpace(maxActiveRaw))
@@ -167,6 +175,14 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 		return Config{}, fmt.Errorf("wait-ttl must be positive, got %s", waitTTL)
 	}
 
+	idleTimeout, err := time.ParseDuration(strings.TrimSpace(idleTimeoutRaw))
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid idle-timeout %q: %w", idleTimeoutRaw, err)
+	}
+	if idleTimeout < 0 {
+		return Config{}, fmt.Errorf("idle-timeout must not be negative, got %s", idleTimeout)
+	}
+
 	idLength, err := strconv.Atoi(strings.TrimSpace(idLengthRaw))
 	if err != nil {
 		return Config{}, fmt.Errorf("invalid id-length %q: %w", idLengthRaw, err)
@@ -193,6 +209,7 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 		MaxMemory:       maxMemory,
 		MaxSize:         maxSize,
 		WaitTTL:         waitTTL,
+		IdleTimeout:     idleTimeout,
 		IDLength:        idLength,
 		TLSCert:         tlsCert,
 		TLSKey:          tlsKey,

@@ -196,7 +196,7 @@ func pipeErrStatus(err error) (int, string) {
 		return http.StatusForbidden, err.Error()
 	case errors.Is(err, pipe.ErrTooLarge):
 		return http.StatusRequestEntityTooLarge, err.Error()
-	case errors.Is(err, pipe.ErrExpired), errors.Is(err, pipe.ErrKilled):
+	case errors.Is(err, pipe.ErrExpired), errors.Is(err, pipe.ErrIdle), errors.Is(err, pipe.ErrKilled):
 		return http.StatusGone, err.Error()
 	default:
 		return http.StatusBadRequest, "upload failed"
