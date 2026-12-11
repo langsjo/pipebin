@@ -36,8 +36,8 @@ starts. Its optional filename and password fields choose the link the same way a
 It sends the data in chunks of up to 32 MiB (at most half the upload's buffer), each only once
 pipebin has room for it, because browsers abort a request whose body cannot be sent for a while
 (Firefox after 30 seconds). While the buffer is full, the page waits for room with requests that
-carry no data. Its progress counts the bytes pipebin has accepted. Keep the page open until it shows
-"done"; a page closed earlier leaves an upload that ends like a vanished uploader, below.
+carry no data. Its progress counts the bytes sent. Keep the page open until it shows "done"; a page
+closed earlier leaves an upload that ends like a vanished uploader, below.
 
 ### Behaviour
 

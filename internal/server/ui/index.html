@@ -95,8 +95,14 @@ progress {
   width: 100%;
   height: 0.65rem;
   margin: 0.5rem 0;
-  accent-color: var(--fg);
+  -webkit-appearance: none;
+  appearance: none;
+  border: 0;
+  background: var(--border);
 }
+progress::-webkit-progress-bar { background: var(--border); }
+progress::-webkit-progress-value { background: var(--fg); }
+progress::-moz-progress-bar { background: var(--fg); }
 .hint { font-size: 0.85rem; margin: 0.25rem 0 0; }
 </style>
 </head>
@@ -174,13 +180,15 @@ curl '{{.Base}}/name' &gt; file
   // Sends the body in chunks of at most `chunk` bytes, each only once the
   // server reports room for it, so no request waits with its body unsent.
   // While the buffer is full, an empty request with want= waits for room.
+  // Progress includes the part of the current chunk already sent, which the
+  // server has room for.
   function upload(url, body, chunk) {
     var off = 0, room = 0, errors = 0;
-    function show(waiting) {
-      var pct = body.size ? Math.floor(off * 100 / body.size) : 100;
+    function show(n, waiting) {
+      var pct = body.size ? Math.floor(n * 100 / body.size) : 100;
       prog.value = pct;
       setStatus((waiting ? "waiting for the downloader to read" : "uploading") + " (" +
-        fmtSize(off) + " / " + fmtSize(body.size) + " accepted, " + pct + "%)");
+        fmtSize(n) + " / " + fmtSize(body.size) + ", " + pct + "%)");
     }
     function step() {
       var size = Math.min(chunk, body.size - off), probe = room < size;
@@ -193,7 +201,7 @@ curl '{{.Base}}/name' &gt; file
           if (st.offset > off) errors = 0; // failures without progress stay counted
           off = st.offset; room = st.room;
           if (xhr.status === 200 && !probe && off === body.size) { prog.value = 100; return finish("done"); }
-          show(room < Math.min(chunk, body.size - off));
+          show(off, room < Math.min(chunk, body.size - off));
           return step();
         }
         if (xhr.status >= 502 && xhr.status <= 504) return xhr.onerror();
@@ -205,9 +213,10 @@ curl '{{.Base}}/name' &gt; file
         room = 0; // resync with a request without data; the last chunk may have been accepted
         setTimeout(step, 2000);
       };
+      if (!probe) xhr.upload.onprogress = function (ev) { show(off + Math.min(ev.loaded, size), false); };
       xhr.send(probe ? null : body.slice(off, off + size));
     }
-    show(false);
+    show(0, false);
     step();
   }
 
