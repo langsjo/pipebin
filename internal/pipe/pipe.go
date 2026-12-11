@@ -3,11 +3,9 @@
 package pipe
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"io"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,13 +13,14 @@ import (
 
 // Errors returned by Store and Pipe. The server maps them to HTTP statuses:
 // ErrTooManyActive/ErrNoMemory → 503, ErrNotFound → 404, ErrBusy → 409,
-// ErrAlreadyStarted → 409, ErrTooLarge → 413.
+// ErrAlreadyStarted → 409, ErrNameTaken → 409, ErrTooLarge → 413.
 var (
 	ErrTooManyActive  = errors.New("too many active pipes")
 	ErrNoMemory       = errors.New("memory limit reached")
 	ErrNotFound       = errors.New("not found")
 	ErrBusy           = errors.New("transfer in progress")
 	ErrAlreadyStarted = errors.New("upload already started")
+	ErrNameTaken      = errors.New("name already in use")
 	ErrTooLarge       = errors.New("upload exceeds maximum size")
 	ErrKilled         = errors.New("pipe closed")
 	ErrExpired        = errors.New("transfer did not start within wait TTL")
@@ -48,10 +47,9 @@ type Config struct {
 	IDLength    int // minimum ID length; grows automatically when crowded
 }
 
-// Info describes a pipe for listings and HEAD responses.
+// Info describes a pipe for HEAD responses.
 type Info struct {
 	ID      string
-	NS      string // namespace; "" for the root namespace
 	Name    string // filename; "<id>" until the extension is known when no name was given
 	Size    int64  // bytes received so far
 	Total   int64  // total size once the upload has started and its length is known, else -1
@@ -66,17 +64,24 @@ type Meta struct {
 	Total       int64  // total size if known, else -1
 }
 
-// Store holds all live pipes.
+// Store holds all live pipes, keyed by their path: "<id>" in the root
+// namespace or "<ns>/<id>". Random IDs and chosen names share that key space.
 // Store.mu and Pipe.mu are never held at the same time to prevent lock-order deadlocks.
 type Store struct {
 	cfg Config
 
 	mu        sync.Mutex
 	pipes     map[string]*Pipe
-	lenCounts map[int]int
+	lenCounts map[int]int // live random IDs by length
 	reserved  int64
-	nextSeq   uint64
 	closed    bool
+}
+
+func pathKey(ns, id string) string {
+	if ns == "" {
+		return id
+	}
+	return ns + "/" + id
 }
 
 // NewStore returns an empty store.
@@ -109,7 +114,7 @@ func (s *Store) Close() {
 	}
 }
 
-// Create allocates a pipe in namespace ns ("" = root).
+// Create allocates a pipe with a random ID in namespace ns ("" = root).
 //
 // name is the uploader-supplied filename ("" = derive "<id>.<ext>" from the
 // sniffed content). declared is the expected size or -1 when unknown; it sets
@@ -118,6 +123,17 @@ func (s *Store) Close() {
 // (declared > MaxSize). The WaitTTL timer starts here: if the pipe has not
 // been both claimed and uploaded to in time, it is killed with ErrExpired.
 func (s *Store) Create(ns, name string, declared int64) (*Pipe, error) {
+	return s.create(ns, "", name, declared)
+}
+
+// CreateNamed allocates a pipe at the chosen path ns/id ("" ns = root), with
+// id also as its filename. Returns ErrNameTaken while another live pipe holds
+// that path; otherwise it behaves like Create.
+func (s *Store) CreateNamed(ns, id string, declared int64) (*Pipe, error) {
+	return s.create(ns, id, id, declared)
+}
+
+func (s *Store) create(ns, fixedID, name string, declared int64) (*Pipe, error) {
 	if declared >= 0 && s.cfg.MaxSize > 0 && declared > s.cfg.MaxSize {
 		return nil, ErrTooLarge
 	}
@@ -143,23 +159,29 @@ func (s *Store) Create(ns, name string, declared int64) (*Pipe, error) {
 		return nil, ErrNoMemory
 	}
 
-	idLen := chooseIDLength(s.cfg.IDLength, s.lenCounts)
-	var id string
-	for {
-		id = randomID(idLen)
-		if _, exists := s.pipes[id]; !exists {
-			break
+	id := fixedID
+	if id != "" {
+		if _, exists := s.pipes[pathKey(ns, id)]; exists {
+			s.mu.Unlock()
+			return nil, ErrNameTaken
+		}
+	} else {
+		idLen := chooseIDLength(s.cfg.IDLength, s.lenCounts)
+		for {
+			id = randomID(idLen)
+			if _, exists := s.pipes[pathKey(ns, id)]; !exists {
+				break
+			}
 		}
 	}
 
-	s.nextSeq++
 	p := &Pipe{
 		store:   s,
 		id:      id,
 		ns:      ns,
+		random:  fixedID == "",
 		token:   randomToken(),
 		created: time.Now(),
-		seq:     s.nextSeq,
 		cap:     bufCap,
 		maxSize: s.cfg.MaxSize,
 		hasName: name != "",
@@ -176,8 +198,10 @@ func (s *Store) Create(ns, name string, declared int64) (*Pipe, error) {
 		p.metaReady = true
 	}
 
-	s.pipes[id] = p
-	s.lenCounts[len(id)]++
+	s.pipes[pathKey(ns, id)] = p
+	if p.random {
+		s.lenCounts[len(id)]++
+	}
 	s.reserved += bufCap
 	s.mu.Unlock()
 
@@ -193,55 +217,31 @@ func (s *Store) Create(ns, name string, declared int64) (*Pipe, error) {
 }
 
 func (s *Store) remove(p *Pipe) {
+	key := pathKey(p.ns, p.id)
 	s.mu.Lock()
-	if cur, ok := s.pipes[p.id]; ok && cur == p {
-		delete(s.pipes, p.id)
-		s.lenCounts[len(p.id)]--
-		if s.lenCounts[len(p.id)] == 0 {
-			delete(s.lenCounts, len(p.id))
+	if cur, ok := s.pipes[key]; ok && cur == p {
+		delete(s.pipes, key)
+		if p.random {
+			s.lenCounts[len(p.id)]--
+			if s.lenCounts[len(p.id)] == 0 {
+				delete(s.lenCounts, len(p.id))
+			}
 		}
 		s.reserved -= p.cap
 	}
 	s.mu.Unlock()
 }
 
-// Lookup finds a pipe by namespace and ID. A pipe in another namespace is
-// ErrNotFound.
+// Lookup finds a pipe by namespace and ID or name.
 func (s *Store) Lookup(ns, id string) (*Pipe, error) {
 	s.mu.Lock()
-	p := s.pipes[id]
+	p := s.pipes[pathKey(ns, id)]
 	s.mu.Unlock()
 
-	if p == nil || p.ns != ns || p.removedAtomic.Load() {
+	if p == nil || p.removedAtomic.Load() {
 		return nil, ErrNotFound
 	}
 	return p, nil
-}
-
-// Waiting lists the unclaimed pipes in namespace ns, oldest first.
-func (s *Store) Waiting(ns string) []Info {
-	s.mu.Lock()
-	candidates := make([]*Pipe, 0, len(s.pipes))
-	for _, p := range s.pipes {
-		if p.ns == ns {
-			candidates = append(candidates, p)
-		}
-	}
-	s.mu.Unlock()
-
-	slices.SortFunc(candidates, func(a, b *Pipe) int {
-		return cmp.Compare(a.seq, b.seq)
-	})
-
-	out := make([]Info, 0, len(candidates))
-	for _, p := range candidates {
-		p.mu.Lock()
-		if !p.removed && !p.claimed {
-			out = append(out, p.infoLocked())
-		}
-		p.mu.Unlock()
-	}
-	return out
 }
 
 // Stats reports the live pipe count and reserved buffer bytes.
@@ -259,9 +259,9 @@ type Pipe struct {
 	store   *Store
 	id      string
 	ns      string
+	random  bool // id was generated rather than chosen by the uploader
 	token   string
 	created time.Time
-	seq     uint64
 	cap     int64
 	maxSize int64
 	hasName bool
@@ -292,8 +292,11 @@ type Pipe struct {
 	err           error
 }
 
-// ID returns the pipe's ID.
+// ID returns the pipe's ID: a random ID, or the name chosen at CreateNamed.
 func (p *Pipe) ID() string { return p.id }
+
+// Random reports whether the ID was generated by Create.
+func (p *Pipe) Random() bool { return p.random }
 
 // Token returns the secret that authorizes Upload for a reserved pipe.
 func (p *Pipe) Token() string { return p.token }
@@ -309,7 +312,6 @@ func (p *Pipe) Info() Info {
 func (p *Pipe) infoLocked() Info {
 	return Info{
 		ID:      p.id,
-		NS:      p.ns,
 		Name:    p.name,
 		Size:    p.received,
 		Total:   p.metaTotalLocked(),

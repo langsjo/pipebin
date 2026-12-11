@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -33,12 +34,23 @@ type server struct {
 	log     *slog.Logger
 }
 
+// requestLog collects metadata for the request log line. Chosen names and
+// namespaces can be secrets, so only random IDs are recorded.
 type requestLog struct {
 	route    string
 	id       string
 	hasNS    bool
+	named    bool
 	bytes    int64
 	bytesSet bool
+}
+
+// setPipe records the pipe a request resolved to.
+func (l *requestLog) setPipe(p *pipe.Pipe) {
+	l.named = !p.Random()
+	if p.Random() {
+		l.id = p.ID()
+	}
 }
 
 // New returns an http.Handler serving pipebin backed by store.
@@ -84,6 +96,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			slog.String("route", reqLog.route),
 			slog.String("id", reqLog.id),
 			slog.Bool("ns", reqLog.hasNS),
+			slog.Bool("named", reqLog.named),
 			slog.Int64("bytes", n),
 			slog.Duration("dur", time.Since(start)),
 			slog.Int("status", sw.status),
@@ -115,91 +128,38 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	segs, trailingSlash, hasEmpty, err := parsePath(r.URL.EscapedPath())
+	t, err := parseTarget(r.URL.EscapedPath())
 	if err != nil {
 		writeError(sw, r, http.StatusBadRequest, "invalid path")
 		return
 	}
-	// Clients and proxies resolve "." and ".." (also as %2E) as dot-segments,
-	// so they cannot be namespaces.
-	if len(segs) > 0 && (segs[0] == "." || segs[0] == "..") {
-		writeError(sw, r, http.StatusBadRequest, "invalid password")
-		return
-	}
+	reqLog.hasNS = t.ns != ""
+	reqLog.named = t.name != ""
 	q := r.URL.Query()
 
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
-		if hasEmpty {
-			writeError(sw, r, http.StatusNotFound, "not found")
-			return
-		}
 		switch {
-		case len(segs) == 0:
-			if q.Has("reserve") {
-				reqLog.route = "reserve"
-				sw.Header().Set("Allow", "POST")
-				writeError(sw, r, http.StatusMethodNotAllowed, "method not allowed")
-				return
-			}
-			if q.Has("list") {
-				reqLog.route = "list"
-				writeError(sw, r, http.StatusNotFound, "not found")
-				return
-			}
+		case q.Has("reserve"):
+			reqLog.route = "reserve"
+			sw.Header().Set("Allow", "POST")
+			writeError(sw, r, http.StatusMethodNotAllowed, "method not allowed")
+		case t.ns == "" && t.name == "":
 			reqLog.route = "page"
-			s.handlePage(sw, r, "")
-
-		case len(segs) == 1 && trailingSlash:
-			reqLog.hasNS = true
-			if q.Has("reserve") {
-				reqLog.route = "reserve"
-				sw.Header().Set("Allow", "POST")
-				writeError(sw, r, http.StatusMethodNotAllowed, "method not allowed")
-				return
-			}
-			if q.Has("list") {
-				reqLog.route = "list"
-				s.handleList(sw, r, segs[0])
-				return
-			}
-			reqLog.route = "page"
-			s.handlePage(sw, r, segs[0])
-
-		case len(segs) == 1 && !trailingSlash:
-			if r.Method == http.MethodHead {
-				reqLog.route = "head"
-				s.handleHead(sw, r, "", segs[0], reqLog)
-				return
-			}
+			s.handlePage(sw, r)
+		case t.name == "":
+			// Namespaces have no page and no listing.
 			reqLog.route = "download"
-			s.handleDownload(sw, r, "", segs[0], reqLog)
-
-		case len(segs) == 2 && !trailingSlash:
-			reqLog.hasNS = true
-			if r.Method == http.MethodHead {
-				reqLog.route = "head"
-				s.handleHead(sw, r, segs[0], segs[1], reqLog)
-				return
-			}
-			reqLog.route = "download"
-			s.handleDownload(sw, r, segs[0], segs[1], reqLog)
-
+			writeNotFound(sw, r)
+		case r.Method == http.MethodHead:
+			reqLog.route = "head"
+			s.handleHead(sw, r, t, reqLog)
 		default:
-			writeError(sw, r, http.StatusNotFound, "not found")
+			reqLog.route = "download"
+			s.handleDownload(sw, r, t, reqLog)
 		}
 
 	case http.MethodPut, http.MethodPost:
-		if len(segs) > 0 && segs[0] == "" {
-			writeError(sw, r, http.StatusNotFound, "not found")
-			return
-		}
-		ns := ""
-		if len(segs) > 0 {
-			ns = segs[0]
-			reqLog.hasNS = true
-		}
-
 		switch {
 		case q.Has("reserve"):
 			reqLog.route = "reserve"
@@ -208,48 +168,82 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeError(sw, r, http.StatusMethodNotAllowed, "method not allowed")
 				return
 			}
-			if len(segs) > 1 {
-				writeError(sw, r, http.StatusNotFound, "not found")
-				return
-			}
-			s.handleReserve(sw, r, ns, q, reqLog)
+			s.handleReserve(sw, r, t, q, reqLog)
 
-		case q.Has("id"):
+		case q.Has("token"):
 			reqLog.route = "upload"
-			s.handleReservedUpload(sw, r, ns, q, reqLog)
+			s.handleReservedUpload(sw, r, t, q, reqLog)
 
 		default:
 			reqLog.route = "upload"
-			s.handleDirectUpload(sw, r, ns, reqLog)
+			s.handleDirectUpload(sw, r, t, reqLog)
 		}
 	}
 }
 
-// parsePath splits an escaped URL path on "/" before unescaping each segment,
-// keeping percent-encoded slashes (%2F) inside a single segment.
-func parsePath(escaped string) (segs []string, trailingSlash bool, hasEmpty bool, err error) {
+// target is a parsed request path: "/" (root), "/<name>", "/<ns>/" or
+// "/<ns>/<name>". Uploads to a path ending in "/" get a random ID.
+type target struct {
+	ns   string // "" for the root
+	name string // "" when the path ends in "/"
+}
+
+const maxSegmentBytes = 128
+
+var errInvalidPath = errors.New("invalid path")
+
+// parseTarget parses an escaped URL path into a target. Deeper paths, empty
+// segments and segments that fail ValidPathSegment are errInvalidPath.
+func parseTarget(escaped string) (target, error) {
 	if escaped == "" || escaped == "/" {
-		return nil, true, false, nil
+		return target{}, nil
 	}
-	trimmed := strings.TrimPrefix(escaped, "/")
+	trimmed, ok := strings.CutPrefix(escaped, "/")
+	if !ok {
+		return target{}, errInvalidPath
+	}
 	parts := strings.Split(trimmed, "/")
-	if parts[len(parts)-1] == "" {
-		trailingSlash = true
+	trailingSlash := parts[len(parts)-1] == ""
+	if trailingSlash {
 		parts = parts[:len(parts)-1]
 	}
-	segs = make([]string, len(parts))
-	for i, part := range parts {
-		if part == "" {
-			hasEmpty = true
-			continue
-		}
-		u, err := url.PathUnescape(part)
-		if err != nil {
-			return nil, false, false, err
-		}
-		segs[i] = u
+	if len(parts) > 2 || (len(parts) == 2 && trailingSlash) {
+		return target{}, errInvalidPath
 	}
-	return segs, trailingSlash, hasEmpty, nil
+	for i, part := range parts {
+		u, err := url.PathUnescape(part)
+		if err != nil || !ValidPathSegment(u) {
+			return target{}, errInvalidPath
+		}
+		parts[i] = u
+	}
+	switch {
+	case len(parts) == 2:
+		return target{ns: parts[0], name: parts[1]}, nil
+	case trailingSlash:
+		return target{ns: parts[0]}, nil
+	default:
+		return target{name: parts[0]}, nil
+	}
+}
+
+// ValidPathSegment reports whether s can be a namespace or a name: 1 to 128
+// bytes of ASCII letters, digits, '.', '_', '~' and '-', and not "." or "..".
+// The set needs no escaping in URLs, shells or HTML.
+func ValidPathSegment(s string) bool {
+	if s == "" || len(s) > maxSegmentBytes || s == "." || s == ".." {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case c == '.', c == '_', c == '~', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (s *server) uploadAllowed(ns string) bool {
@@ -308,11 +302,14 @@ func validLinkHost(host string) bool {
 }
 
 func (s *server) pipeLink(r *http.Request, ns, id string) string {
-	base := s.baseURL(r)
+	return s.baseURL(r) + "/" + pathKey(ns, id)
+}
+
+func pathKey(ns, id string) string {
 	if ns == "" {
-		return base + "/" + id
+		return id
 	}
-	return base + "/" + url.PathEscape(ns) + "/" + id
+	return ns + "/" + id
 }
 
 func (s *server) clientIP(r *http.Request) string {

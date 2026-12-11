@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"pipebin/internal/server"
 )
 
 const (
@@ -200,6 +202,11 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 		uploadPasswords = parsePasswordList(pwRaw)
 		if strings.TrimSpace(pwRaw) != "" && len(uploadPasswords) == 0 {
 			return Config{}, errors.New("PIPEBIN_UPLOAD_PASSWORDS is set but lists no passwords")
+		}
+		for _, pw := range uploadPasswords {
+			if !server.ValidPathSegment(pw) {
+				return Config{}, errors.New("PIPEBIN_UPLOAD_PASSWORDS entries may contain only letters, digits and . _ ~ - (at most 128 bytes)")
+			}
 		}
 	}
 

@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -622,99 +623,90 @@ func TestNginxStatusPaths(t *testing.T) {
 	})
 }
 
-func TestNginxPasswordNamespaces(t *testing.T) {
+func TestNginxPaths(t *testing.T) {
 	t.Parallel()
 
-	t.Run("open_namespaces_and_list", func(t *testing.T) {
+	t.Run("random_named_and_namespaced", func(t *testing.T) {
 		t.Parallel()
 		st := startStack(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 
-		payload1 := []byte("namespace item one\n")
-		payload2 := []byte("namespace item two\n")
-
-		status1, _, body1 := runCurlStatus(t, ctx, bytes.NewReader(payload1),
-			"-k", "--http1.1", "-T", "-", st.baseURL+"/mysecret")
-		if status1 != 200 {
-			t.Fatalf("upload to /mysecret status = %d, body = %q", status1, body1)
+		upload := func(target string, payload []byte) string {
+			t.Helper()
+			status, _, body := runCurlStatus(t, ctx, bytes.NewReader(payload), "-k", "--http1.1", "-T", "-", st.baseURL+target)
+			if status != 200 {
+				t.Fatalf("upload to %s status = %d, body = %q", target, status, body)
+			}
+			return strings.TrimSpace(string(body))
 		}
-		link1 := strings.TrimSpace(string(body1))
-		assertLinkPrefix(t, link1, st.baseURL+"/mysecret/")
-		id1 := strings.TrimPrefix(link1, st.baseURL+"/mysecret/")
-
-		status2, _, body2 := runCurlStatus(t, ctx, bytes.NewReader(payload2),
-			"-k", "--http1.1", "-T", "-", st.baseURL+"/mysecret/")
-		if status2 != 200 {
-			t.Fatalf("upload to /mysecret/ status = %d, body = %q", status2, body2)
-		}
-		link2 := strings.TrimSpace(string(body2))
-		assertLinkPrefix(t, link2, st.baseURL+"/mysecret/")
-		id2 := strings.TrimPrefix(link2, st.baseURL+"/mysecret/")
-
-		// Same ID at root namespace must 404.
-		rootStatus, _, _ := runCurlStatus(t, ctx, nil, "-k", "--http1.1", st.baseURL+"/"+id1)
-		if rootStatus != 404 {
-			t.Fatalf("GET root /%s status = %d, want 404", id1, rootStatus)
+		download := func(link string, want []byte) map[string]string {
+			t.Helper()
+			status, hdrs, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", link)
+			if status != 200 || !bytes.Equal(body, want) {
+				t.Fatalf("download %s status=%d body=%q, want %q", link, status, body, want)
+			}
+			return hdrs
 		}
 
-		// Root ?list must 404.
-		rootListStatus, _, _ := runCurlStatus(t, ctx, nil, "-k", "--http1.1", st.baseURL+"/?list")
-		if rootListStatus != 404 {
-			t.Fatalf("GET /?list status = %d, want 404", rootListStatus)
+		// "/<ns>/" gets a random ID under the namespace, unreachable from the root.
+		nsLink := upload("/mysecret/", []byte("namespaced\n"))
+		assertLinkPrefix(t, nsLink, st.baseURL+"/mysecret/")
+		id := strings.TrimPrefix(nsLink, st.baseURL+"/mysecret/")
+		if status, _, _ := runCurlStatus(t, ctx, nil, "-k", "--http1.1", st.baseURL+"/"+id); status != 404 {
+			t.Fatalf("GET /%s from the root status = %d, want 404", id, status)
+		}
+		download(nsLink, []byte("namespaced\n"))
+
+		// "/<name>" and "/<ns>/<name>" are the link itself; the last segment is the filename.
+		for _, target := range []string{"/myfile.txt", "/mysecret/report.txt"} {
+			payload := []byte("named " + target + "\n")
+			if link := upload(target, payload); link != st.baseURL+target {
+				t.Fatalf("upload to %s link = %q, want %q", target, link, st.baseURL+target)
+			}
+			hdrs := download(st.baseURL+target, payload)
+			if want := `filename="` + path.Base(target) + `"`; !strings.Contains(hdrs["content-disposition"], want) {
+				t.Fatalf("Content-Disposition %q, want %s", hdrs["content-disposition"], want)
+			}
 		}
 
-		// Namespace ?list must include both waiting pipes.
-		type listItem struct {
-			ID  string `json:"id"`
-			URL string `json:"url"`
+		// curl -T file host/ sends PUT /<file>.
+		inPath := filepath.Join(t.TempDir(), "notes.txt")
+		if err := os.WriteFile(inPath, []byte("from a file\n"), 0o600); err != nil {
+			t.Fatal(err)
 		}
-		listStatus, _, listBody := runCurlStatus(t, ctx, nil, "-k", "--http1.1", st.baseURL+"/mysecret/?list")
-		if listStatus != 200 {
-			t.Fatalf("GET /mysecret/?list status = %d, body = %q", listStatus, listBody)
+		status, _, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-T", inPath, st.baseURL+"/")
+		if link := strings.TrimSpace(string(body)); status != 200 || link != st.baseURL+"/notes.txt" {
+			t.Fatalf("curl -T notes.txt: status %d link %q", status, link)
 		}
-		var items []listItem
-		if err := json.Unmarshal(listBody, &items); err != nil {
-			t.Fatalf("unmarshal list JSON %q: %v", listBody, err)
+		download(st.baseURL+"/notes.txt", []byte("from a file\n"))
+
+		// A live name is taken: a reservation holds it, a direct upload gets 409.
+		if status, _, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-X", "POST", st.baseURL+"/held.txt?reserve&size=3"); status != 200 {
+			t.Fatalf("reserve /held.txt status = %d (body=%q)", status, body)
 		}
-		if len(items) != 2 || items[0].ID != id1 || items[1].ID != id2 {
-			t.Fatalf("unexpected list items: %+v (want [%s, %s])", items, id1, id2)
+		if status, _, body := runCurlStatus(t, ctx, strings.NewReader("abc"), "-k", "--http1.1", "-T", "-", st.baseURL+"/held.txt"); status != 409 {
+			t.Fatalf("upload to a held name status = %d, want 409 (body=%q)", status, body)
 		}
 
-		// Claim and download link1.
-		dl1Status, _, dl1Body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", link1)
-		if dl1Status != 200 || !bytes.Equal(dl1Body, payload1) {
-			t.Fatalf("download link1 status=%d body=%q", dl1Status, dl1Body)
+		// Misses are 404: a page for browsers, text for curl. Namespaces have no listing.
+		for _, target := range []string{"/nothing", "/mysecret/", "/mysecret/?list"} {
+			status, hdrs, _ := runCurlStatus(t, ctx, nil, "-k", "--http1.1", st.baseURL+target)
+			if status != 404 || !strings.HasPrefix(hdrs["content-type"], "text/plain") {
+				t.Fatalf("GET %s = %d %q, want plain 404", target, status, hdrs["content-type"])
+			}
+			status, hdrs, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-H", "Accept: text/html", st.baseURL+target)
+			if status != 404 || !strings.HasPrefix(hdrs["content-type"], "text/html") || !bytes.Contains(body, []byte("Nothing is waiting")) {
+				t.Fatalf("browser GET %s = %d %q, want the HTML 404 page", target, status, hdrs["content-type"])
+			}
 		}
 
-		// After link1 is claimed, it must no longer appear in ?list.
-		listStatus, _, listBody = runCurlStatus(t, ctx, nil, "-k", "--http1.1", st.baseURL+"/mysecret/?list")
-		if listStatus != 200 {
-			t.Fatalf("GET /mysecret/?list after claim status = %d", listStatus)
-		}
-		items = nil
-		if err := json.Unmarshal(listBody, &items); err != nil {
-			t.Fatalf("unmarshal list JSON %q: %v", listBody, err)
-		}
-		if len(items) != 1 || items[0].ID != id2 {
-			t.Fatalf("expected only %s in list after claiming %s, got %+v", id2, id1, items)
-		}
-
-		// Drain link2 and verify list becomes empty.
-		dl2Status, _, dl2Body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", link2)
-		if dl2Status != 200 || !bytes.Equal(dl2Body, payload2) {
-			t.Fatalf("download link2 status=%d body=%q", dl2Status, dl2Body)
-		}
-		listStatus, _, listBody = runCurlStatus(t, ctx, nil, "-k", "--http1.1", st.baseURL+"/mysecret/?list")
-		if listStatus != 200 {
-			t.Fatalf("GET /mysecret/?list when empty status = %d", listStatus)
-		}
-		items = nil
-		if err := json.Unmarshal(listBody, &items); err != nil {
-			t.Fatalf("unmarshal empty list JSON %q: %v", listBody, err)
-		}
-		if len(items) != 0 {
-			t.Fatalf("expected empty list, got %+v", items)
+		// Deeper paths and empty segments are 400.
+		for _, target := range []string{"/a/b/c", "/a/b/", "/a//b", "/a%2Fb"} {
+			status, _, _ := runCurlStatus(t, ctx, strings.NewReader("x"), "-k", "--http1.1", "--path-as-is", "-T", "-", st.baseURL+target)
+			if status != 400 {
+				t.Fatalf("upload to %s status = %d, want 400", target, status)
+			}
 		}
 	})
 
@@ -724,41 +716,41 @@ func TestNginxPasswordNamespaces(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		for _, path := range []string{"/", "/c"} {
+		for _, target := range []string{"/", "/c/", "/a", "/c/name.txt"} {
 			status, _, body := runCurlStatus(t, ctx, strings.NewReader("nope\n"),
-				"-k", "--http1.1", "-T", "-", st.baseURL+path)
+				"-k", "--http1.1", "-T", "-", st.baseURL+target)
 			if status != 403 {
-				t.Fatalf("upload to %s status = %d, want 403 (body=%q)", path, status, body)
+				t.Fatalf("upload to %s status = %d, want 403 (body=%q)", target, status, body)
 			}
 		}
 
-		// Root HTML page must show the disabled note and no <form>.
+		// The root page keeps the form and requires the password.
 		pageStatus, _, pageBody := runCurlStatus(t, ctx, nil,
 			"-k", "--http1.1", "-H", "Accept: text/html", st.baseURL+"/")
-		if pageStatus != 200 {
-			t.Fatalf("GET / HTML status = %d, want 200", pageStatus)
-		}
-		pageStr := strings.ToLower(string(pageBody))
-		if !strings.Contains(pageStr, "disabled") {
-			t.Fatalf("root page missing disabled note: %q", string(pageBody))
-		}
-		if strings.Contains(pageStr, "<form") {
-			t.Fatalf("root page should not contain a form when uploads are disabled: %q", string(pageBody))
+		if pageStatus != 200 || !bytes.Contains(pageBody, []byte("<form")) || !bytes.Contains(pageBody, []byte(" required")) {
+			t.Fatalf("root page status %d, want the form with a required password: %q", pageStatus, pageBody)
 		}
 
-		// Allowed namespace /a succeeds and downloads without auth.
-		payload := []byte("authorized upload\n")
-		status, _, body := runCurlStatus(t, ctx, bytes.NewReader(payload),
-			"-k", "--http1.1", "-T", "-", st.baseURL+"/a")
-		if status != 200 {
-			t.Fatalf("upload to /a status = %d, want 200 (body=%q)", status, body)
-		}
-		link := strings.TrimSpace(string(body))
-		assertLinkPrefix(t, link, st.baseURL+"/a/")
-
-		dlStatus, _, dlBody := runCurlStatus(t, ctx, nil, "-k", "--http1.1", link)
-		if dlStatus != 200 || !bytes.Equal(dlBody, payload) {
-			t.Fatalf("download from /a status=%d body=%q", dlStatus, dlBody)
+		for _, tc := range []struct{ target, prefix string }{
+			{"/a/", st.baseURL + "/a/"},
+			{"/b/name.txt", st.baseURL + "/b/name.txt"},
+		} {
+			payload := []byte("authorized upload " + tc.target + "\n")
+			status, _, body := runCurlStatus(t, ctx, bytes.NewReader(payload),
+				"-k", "--http1.1", "-T", "-", st.baseURL+tc.target)
+			if status != 200 {
+				t.Fatalf("upload to %s status = %d, want 200 (body=%q)", tc.target, status, body)
+			}
+			link := strings.TrimSpace(string(body))
+			if strings.HasSuffix(tc.target, "/") {
+				assertLinkPrefix(t, link, tc.prefix)
+			} else if link != tc.prefix {
+				t.Fatalf("upload to %s link = %q, want %q", tc.target, link, tc.prefix)
+			}
+			dlStatus, _, dlBody := runCurlStatus(t, ctx, nil, "-k", "--http1.1", link)
+			if dlStatus != 200 || !bytes.Equal(dlBody, payload) {
+				t.Fatalf("download %s status=%d body=%q", link, dlStatus, dlBody)
+			}
 		}
 	})
 }
@@ -798,14 +790,14 @@ func TestNginxReservedUploadFlow(t *testing.T) {
 	}
 
 	// Bad token must return 403.
-	badURL := fmt.Sprintf("%s/pw/?id=%s&token=00000000000000000000000000000000", st.baseURL, res.ID)
+	badURL := fmt.Sprintf("%s/pw/%s?token=00000000000000000000000000000000", st.baseURL, res.ID)
 	badStatus, _, badBody := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-T", inPath, badURL)
 	if badStatus != 403 {
 		t.Fatalf("reserved PUT with bad token status = %d, want 403 (body=%q)", badStatus, badBody)
 	}
 
 	// Valid token PUT with Content-Length succeeds.
-	putURL := fmt.Sprintf("%s/pw/?id=%s&token=%s", st.baseURL, res.ID, res.Token)
+	putURL := fmt.Sprintf("%s/pw/%s?token=%s", st.baseURL, res.ID, res.Token)
 	putStatus, _, putBody := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-T", inPath, putURL)
 	if putStatus != 200 {
 		t.Fatalf("reserved PUT status = %d, want 200 (body=%q)", putStatus, putBody)
@@ -847,6 +839,26 @@ func TestNginxReservedUploadFlow(t *testing.T) {
 	}
 	if !bytes.Equal(savedBytes, payload) {
 		t.Fatalf("saved file content mismatch: got %q, want %q", savedBytes, payload)
+	}
+
+	// Reserving a chosen name, as the web UI does when the filename field is set.
+	status, _, body = runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-X", "POST",
+		fmt.Sprintf("%s/pw/chosen.txt?reserve&size=%d", st.baseURL, len(payload)))
+	if status != 200 {
+		t.Fatalf("named reserve status = %d (body=%q)", status, body)
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.ID != "chosen.txt" || res.URL != st.baseURL+"/pw/chosen.txt" {
+		t.Fatalf("named reserve response %+v", res)
+	}
+	if status, _, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-T", inPath, res.URL+"?token="+res.Token); status != 200 {
+		t.Fatalf("named reserved PUT status = %d (body=%q)", status, body)
+	}
+	status, hdrs, dl := runCurlStatus(t, ctx, nil, "-k", "--http1.1", res.URL)
+	if status != 200 || !bytes.Equal(dl, payload) || !strings.Contains(hdrs["content-disposition"], `filename="chosen.txt"`) {
+		t.Fatalf("named download status %d body %q Content-Disposition %q", status, dl, hdrs["content-disposition"])
 	}
 }
 

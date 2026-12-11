@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -61,55 +60,13 @@ var botUserAgents = []string{
 	"duckduckbot",
 }
 
-type listItem struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Size  int64  `json:"size"`
-	Total int64  `json:"total"`
-	Age   int64  `json:"age"`
-	URL   string `json:"url"`
-}
-
-func (s *server) handleList(w http.ResponseWriter, r *http.Request, ns string) {
-	waiting := s.store.Waiting(ns)
-	now := time.Now()
-	items := make([]listItem, 0, len(waiting))
-	for _, info := range waiting {
-		age := int64(now.Sub(info.Created).Seconds())
-		if age < 0 {
-			age = 0
-		}
-		items = append(items, listItem{
-			ID:    info.ID,
-			Name:  info.Name,
-			Size:  info.Size,
-			Total: info.Total,
-			Age:   age,
-			URL:   s.pipeLink(r, ns, info.ID),
-		})
-	}
-
-	body, err := json.Marshal(items)
+func (s *server) handleDownload(w http.ResponseWriter, r *http.Request, t target, reqLog *requestLog) {
+	p, err := s.store.Lookup(t.ns, t.name)
 	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "encode list")
+		writeNotFound(w, r)
 		return
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(body)
-	}
-}
-
-func (s *server) handleDownload(w http.ResponseWriter, r *http.Request, ns, id string, reqLog *requestLog) {
-	p, err := s.store.Lookup(ns, id)
-	if err != nil {
-		writeError(w, r, http.StatusNotFound, "not found")
-		return
-	}
-	reqLog.id = p.ID()
+	reqLog.setPipe(p)
 
 	if isBotUA(r.UserAgent()) {
 		writeError(w, r, http.StatusForbidden, "link preview bots are not allowed")
@@ -205,13 +162,13 @@ func (s *server) handleDownload(w http.ResponseWriter, r *http.Request, ns, id s
 	reqLog.bytesSet = true
 }
 
-func (s *server) handleHead(w http.ResponseWriter, r *http.Request, ns, id string, reqLog *requestLog) {
-	p, err := s.store.Lookup(ns, id)
+func (s *server) handleHead(w http.ResponseWriter, r *http.Request, t target, reqLog *requestLog) {
+	p, err := s.store.Lookup(t.ns, t.name)
 	if err != nil {
-		writeError(w, r, http.StatusNotFound, "not found")
+		writeNotFound(w, r)
 		return
 	}
-	reqLog.id = p.ID()
+	reqLog.setPipe(p)
 
 	info := p.Info()
 	if info.Claimed {

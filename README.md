@@ -9,16 +9,20 @@ and is never written to disk or logged. Each upload can be downloaded once.
 ## Usage
 
 ```sh
-# upload from stdin or a file; prints the link immediately
+# upload with a random link; prints the link immediately
 some-command | curl -T- https://pipe.example
-curl -T- https://pipe.example < file.tar.gz
 curl --data-binary @file.tar.gz https://pipe.example
 
-# upload into a password namespace; the link becomes https://pipe.example/<password>/<id>
-curl -T- https://pipe.example/secret < file.tar.gz
+# upload to a chosen link: https://pipe.example/backup.tar.gz
+curl -T- https://pipe.example/backup.tar.gz < file.tar.gz
+curl -T backup.tar.gz https://pipe.example/      # curl appends the file name
+
+# upload under a password: https://pipe.example/secret/<id> or https://pipe.example/secret/<name>
+curl -T- https://pipe.example/secret/ < file.tar.gz
+curl -T- https://pipe.example/secret/backup.tar.gz < file.tar.gz
 
 # download (once)
-curl https://pipe.example/ab12 > file.tar.gz
+curl https://pipe.example/backup.tar.gz > file.tar.gz
 curl -OJ https://pipe.example/ab12
 ```
 
@@ -28,8 +32,8 @@ When curl's output is piped or captured instead of shown on a terminal, add `-N`
 before the upload finishes.
 
 The web page at `/` uploads a picked file or pasted text and shows the link before the upload
-starts. Keep the page open until it shows "done". `/<password>/` shows the same form plus
-a list of uploads in that namespace that are still waiting for a downloader.
+starts. Its optional filename and password fields choose the link the same way as the paths above.
+Keep the page open until it shows "done".
 
 ### Behaviour
 
@@ -43,10 +47,15 @@ a list of uploads in that namespace that are still waiting for a downloader.
   the uploader is disconnected too; there is no resume.
 - Link-preview bots (Slack, Discord, Telegram, WhatsApp, Signal, iMessage, ...) get `403` and do not
   consume the upload.
-- Text and images are served inline, everything else as an attachment. Uploads from curl are named
-  `<id>.<ext>`, with the extension guessed from the content.
-- `/` uploads without a password. In `/<password>` the first path segment is always the password,
-  so `curl -T file https://pipe.example` uploads into the namespace `file`.
+- Upload paths are `/`, `/<name>`, `/<password>/` and `/<password>/<name>`. A path ending in `/`
+  gets a random ID; otherwise the upload path is the link. Names and passwords are 1 to 128
+  characters of letters, digits and `. _ ~ -`; other paths get `400`.
+- A chosen link that a live upload already holds gets `409`. It is free again once that upload is
+  downloaded, expires or fails.
+- Links with no upload behind them, including `/<password>/`, get `404`. There is no listing.
+- Text and images are served inline, everything else as an attachment. A chosen link's last
+  segment is the download filename; random links use the web page's file name or `<id>.<ext>`,
+  with the extension guessed from the content.
 
 ## Configuration
 
@@ -66,10 +75,11 @@ Each option is a flag and an environment variable; the flag wins. Sizes accept b
 | `-idle-timeout` | `PIPEBIN_IDLE_TIMEOUT` | `10m` | Closes a transfer in which no data moves for this long; `0` disables it. Inputs with long silent gaps, such as `tail -f log \| curl -T- ...`, are cut unless it is raised or disabled. |
 | `-id-length` | `PIPEBIN_ID_LENGTH` | `4` | Minimum ID length; grows when half the IDs of that length are in use. |
 | `-tls-cert`, `-tls-key` | `PIPEBIN_TLS_CERT`, `PIPEBIN_TLS_KEY` | | Serve TLS from these PEM files. |
-| | `PIPEBIN_UPLOAD_PASSWORDS` | | Comma-separated. When set, uploads are only accepted to `/<one of these>`; downloads still work for anyone with a link. |
+| | `PIPEBIN_UPLOAD_PASSWORDS` | | Comma-separated. When set, uploads are only accepted to `/<one of these>/` and `/<one of these>/<name>`; downloads still work for anyone with a link. |
 
-Logs go to stderr and contain request metadata only: method, ID, whether a namespace was used,
-bytes, duration, status and client IP.
+Logs go to stderr and contain request metadata only: method, random ID, whether a password or a
+chosen name was used, bytes, duration, status and client IP. Chosen names and passwords are not
+logged.
 
 ## Reverse proxy (nginx)
 
@@ -77,7 +87,7 @@ nginx 1.29.4 or later is required for `proxy_http_version 2`. nginx must stream 
 to pipebin and speak HTTP/2 to it; with HTTP/1.1 to the upstream,
 nginx stalls or drops uploads that receive the link before the body is sent. The proxy and client
 body timeouts must be at least the wait TTL and the idle timeout, since either side can sit idle
-that long. Request paths and queries carry namespace passwords and upload tokens, so the access
+that long. Request paths and queries carry chosen names, passwords and upload tokens, so the access
 log is off for this location; nginx's error log still records the request line when the upstream
 fails. Run pipebin with `PIPEBIN_LISTEN=127.0.0.1:8080` so it is only reachable through nginx, and
 `PIPEBIN_TRUSTED_PROXIES=127.0.0.1`. `$host` carries no port; if nginx listens on a non-default

@@ -688,7 +688,7 @@ func TestMaxSizeEnforcement(t *testing.T) {
 	p3.Kill(ErrKilled)
 }
 
-func TestNamespaceIsolationAndWaitingOrder(t *testing.T) {
+func TestNamespaceIsolation(t *testing.T) {
 	s := NewStore(Config{
 		MaxBuffer: 64 << 10,
 		MaxActive: 10,
@@ -701,11 +701,7 @@ func TestNamespaceIsolationAndWaitingOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pA1, err := s.Create("alpha", "a1.txt", 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pA2, err := s.Create("alpha", "a2.txt", 10)
+	pA, err := s.Create("alpha", "a1.txt", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -714,40 +710,90 @@ func TestNamespaceIsolationAndWaitingOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Cross-namespace Lookup must fail with ErrNotFound.
 	if _, err := s.Lookup("alpha", pRoot.ID()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Lookup root in alpha = %v, want ErrNotFound", err)
 	}
-	if _, err := s.Lookup("", pA1.ID()); !errors.Is(err, ErrNotFound) {
+	if _, err := s.Lookup("", pA.ID()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Lookup alpha in root = %v, want ErrNotFound", err)
 	}
 	if _, err := s.Lookup("alpha", pB.ID()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Lookup beta in alpha = %v, want ErrNotFound", err)
 	}
-	if got, err := s.Lookup("alpha", pA1.ID()); err != nil || got != pA1 {
-		t.Fatalf("Lookup alpha pA1 = (%v, %v)", got, err)
+	if got, err := s.Lookup("alpha", pA.ID()); err != nil || got != pA {
+		t.Fatalf("Lookup alpha pA = (%v, %v)", got, err)
 	}
+}
 
-	// Waiting returns only unclaimed pipes in that namespace, oldest first.
-	waiting := s.Waiting("alpha")
-	if len(waiting) != 2 || waiting[0].ID != pA1.ID() || waiting[1].ID != pA2.ID() {
-		t.Fatalf("Waiting(alpha) = %+v, want [%s, %s]", waiting, pA1.ID(), pA2.ID())
-	}
+func TestNamedPipes(t *testing.T) {
+	s := NewStore(Config{
+		MaxBuffer: 64 << 10,
+		MaxActive: 10,
+		MaxMemory: 10 << 20,
+		IDLength:  4,
+	})
+	defer s.Close()
 
-	// Claiming pA1 removes it from Waiting.
-	r, err := pA1.Claim()
+	p, err := s.CreateNamed("", "notes.txt", 5)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
-
-	waiting = s.Waiting("alpha")
-	if len(waiting) != 1 || waiting[0].ID != pA2.ID() {
-		t.Fatalf("Waiting(alpha) after claim = %+v, want [%s]", waiting, pA2.ID())
+	if p.ID() != "notes.txt" || p.Random() || p.Info().Name != "notes.txt" {
+		t.Fatalf("named pipe: id %q random %v name %q", p.ID(), p.Random(), p.Info().Name)
+	}
+	if got, err := s.Lookup("", "notes.txt"); err != nil || got != p {
+		t.Fatalf("Lookup named = (%v, %v)", got, err)
 	}
 
-	if got := s.Waiting("nonexistent"); len(got) != 0 {
-		t.Fatalf("Waiting(nonexistent) = %+v, want empty", got)
+	// A taken path is refused; the same name elsewhere is not.
+	if _, err := s.CreateNamed("", "notes.txt", 5); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("second CreateNamed = %v, want ErrNameTaken", err)
+	}
+	other, err := s.CreateNamed("pw", "notes.txt", 5)
+	if err != nil {
+		t.Fatalf("same name in a namespace: %v", err)
+	}
+	other.Kill(ErrKilled)
+
+	// The name is free again once its pipe is gone.
+	p.Kill(ErrKilled)
+	again, err := s.CreateNamed("", "notes.txt", 5)
+	if err != nil {
+		t.Fatalf("CreateNamed after kill: %v", err)
+	}
+	again.Kill(ErrKilled)
+	if active, reserved := s.Stats(); active != 0 || reserved != 0 {
+		t.Fatalf("Stats after kills = (%d, %d)", active, reserved)
+	}
+}
+
+// Random IDs share the key space with chosen names, so a random ID never
+// lands on a live name.
+func TestRandomIDsAvoidNames(t *testing.T) {
+	s := NewStore(Config{
+		MaxBuffer: 64 << 10,
+		MaxActive: 40,
+		MaxMemory: 40 << 20,
+		IDLength:  1,
+	})
+	defer s.Close()
+
+	// Hold 17 of the 36 one-character paths by name; random IDs must use the
+	// remaining 19.
+	names := map[string]bool{}
+	for _, c := range "abcdefghijklmnopq" {
+		if _, err := s.CreateNamed("", string(c), 1); err != nil {
+			t.Fatal(err)
+		}
+		names[string(c)] = true
+	}
+	for i := 0; i < 18; i++ {
+		p, err := s.Create("", "", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(p.ID()) == 1 && names[p.ID()] {
+			t.Fatalf("random ID %q collides with a live name", p.ID())
+		}
 	}
 }
 
@@ -789,10 +835,10 @@ func TestIDLengthGrowth(t *testing.T) {
 		if !isValidID(p.ID()) {
 			t.Fatalf("invalid ID chars: %q", p.ID())
 		}
-		if _, dup := seen[p.ID()]; dup {
-			t.Fatalf("duplicate global ID %q", p.ID())
+		if _, dup := seen[pathKey(ns, p.ID())]; dup {
+			t.Fatalf("duplicate ID %q in namespace %q", p.ID(), ns)
 		}
-		seen[p.ID()] = struct{}{}
+		seen[pathKey(ns, p.ID())] = struct{}{}
 		pipes = append(pipes, p)
 	}
 
@@ -809,7 +855,7 @@ func TestIDLengthGrowth(t *testing.T) {
 			t.Fatalf("invalid ID chars: %q", p.ID())
 		}
 		if _, dup := seen[p.ID()]; dup {
-			t.Fatalf("duplicate global ID %q", p.ID())
+			t.Fatalf("duplicate ID %q", p.ID())
 		}
 		seen[p.ID()] = struct{}{}
 		pipes = append(pipes, p)
@@ -1150,7 +1196,7 @@ func TestStoreCloseAndConcurrentRaces(t *testing.T) {
 		IDLength:  4,
 	})
 
-	// Race Claim, Upload, Waiting, Lookup, Kill against short WaitTTL.
+	// Race Claim, Upload, Lookup, Kill against short WaitTTL.
 	var wg sync.WaitGroup
 	for i := 0; i < 32; i++ {
 		p, err := s.Create("ns", "", -1)
@@ -1173,7 +1219,6 @@ func TestStoreCloseAndConcurrentRaces(t *testing.T) {
 		}(p)
 		go func(p *Pipe) {
 			defer wg.Done()
-			_ = s.Waiting("ns")
 			_, _ = s.Lookup("ns", p.ID())
 		}(p)
 	}

@@ -51,12 +51,18 @@ func TestRoutingAndMethods(t *testing.T) {
 	store := newTestStore(t)
 	h, _ := newTestServer(t, Config{}, store)
 
-	t.Run("root HTML page", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "http://bin.test/", nil)
-		req.Header.Set("Accept", "text/html,application/xhtml+xml")
+	get := func(target, accept string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "http://bin.test"+target, nil)
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
+		return rec
+	}
 
+	t.Run("root HTML page", func(t *testing.T) {
+		rec := get("/", "text/html,application/xhtml+xml")
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200", rec.Code)
 		}
@@ -70,85 +76,59 @@ func TestRoutingAndMethods(t *testing.T) {
 		if !strings.Contains(html.UnescapeString(body), `href="data:image/svg+xml;base64,`) {
 			t.Errorf("missing embedded favicon data URI in:\n%s", body)
 		}
-		if !strings.Contains(body, `data-nsbase="/"`) {
-			t.Errorf("missing data-nsbase=/ in page")
+		if !strings.Contains(body, `id="pw"`) || strings.Contains(body, "required") {
+			t.Errorf("want an optional password field on the open root page")
 		}
-		if !strings.Contains(body, `id="pw"`) {
-			t.Errorf("expected password field on open root page")
+		if !strings.Contains(body, `id="name"`) {
+			t.Errorf("missing filename field")
 		}
 	})
 
 	t.Run("root plain-text usage without text/html Accept", func(t *testing.T) {
 		for _, accept := range []string{"", "*/*", "application/json", "text/html;q=0"} {
-			req := httptest.NewRequest(http.MethodGet, "http://bin.test/", nil)
-			if accept != "" {
-				req.Header.Set("Accept", accept)
-			}
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
-
+			rec := get("/", accept)
 			if rec.Code != http.StatusOK {
 				t.Fatalf("Accept=%q status = %d, want 200", accept, rec.Code)
 			}
 			if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
 				t.Fatalf("Accept=%q Content-Type = %q, want text/plain", accept, ct)
 			}
-			if !strings.Contains(rec.Body.String(), "http://bin.test/") {
-				t.Errorf("Accept=%q usage missing base URL: %q", accept, rec.Body.String())
+			if !strings.Contains(rec.Body.String(), "curl -T- http://bin.test/<name> < file") {
+				t.Errorf("Accept=%q usage missing named upload: %q", accept, rec.Body.String())
 			}
 		}
 	})
 
-	t.Run("namespace HTML page with encoded slash", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "http://bin.test/a%2Fb/", nil)
-		req.Header.Set("Accept", "text/html")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200", rec.Code)
-		}
-		body := rec.Body.String()
-		if !strings.Contains(body, `data-nsbase="/a%2Fb/"`) {
-			t.Errorf("expected data-nsbase=\"/a%%2Fb/\", got body:\n%s", body)
-		}
-		if !strings.Contains(body, `data-ns="a/b"`) {
-			t.Errorf("expected decoded data-ns=\"a/b\"")
-		}
-		if strings.Contains(body, `id="pw"`) {
-			t.Errorf("namespace page must not show password input")
-		}
-	})
-
-	t.Run("root list is 404", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "http://bin.test/?list", nil)
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusNotFound {
-			t.Fatalf("status = %d, want 404", rec.Code)
-		}
-	})
-
-	t.Run("single segment GET is ID lookup never namespace redirect", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "http://bin.test/myroom", nil)
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusNotFound {
-			t.Fatalf("status = %d, want 404", rec.Code)
-		}
-		if loc := rec.Header().Get("Location"); loc != "" {
-			t.Fatalf("unexpected redirect Location = %q", loc)
-		}
-	})
-
-	t.Run("deeper GET paths and empty segments are 404", func(t *testing.T) {
-		for _, target := range []string{"/a/b/c", "/a/b/", "//", "/a//b"} {
-			req := httptest.NewRequest(http.MethodGet, "http://bin.test"+target, nil)
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
-			if rec.Code != http.StatusNotFound {
-				t.Errorf("GET %s status = %d, want 404", target, rec.Code)
+	t.Run("missing pipes are 404, as a page for browsers", func(t *testing.T) {
+		for _, target := range []string{"/myroom", "/pw/myroom", "/pw/", "/pw/?list"} {
+			rec := get(target, "")
+			if rec.Code != http.StatusNotFound || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/plain") {
+				t.Errorf("GET %s: %d %q, want plain 404", target, rec.Code, rec.Header().Get("Content-Type"))
 			}
+			rec = get(target, "text/html")
+			if rec.Code != http.StatusNotFound || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") ||
+				!strings.Contains(rec.Body.String(), "Nothing is waiting at this link") {
+				t.Errorf("GET %s from a browser: %d %q, want the HTML 404 page", target, rec.Code, rec.Header().Get("Content-Type"))
+			}
+		}
+	})
+
+	t.Run("invalid paths are 400", func(t *testing.T) {
+		long := "/" + strings.Repeat("a", 129)
+		for _, target := range []string{"/a/b/c", "/a/b/", "//", "/a//b", "//x", "/a%2Fb", "/x%20y", "/%2E%2E/x", "/a/%2E", "/caf%C3%A9", long} {
+			for _, method := range []string{http.MethodGet, http.MethodPut} {
+				req := httptest.NewRequest(method, "http://bin.test/", strings.NewReader("x"))
+				req.URL.RawPath = target
+				req.URL.Path, _ = url.PathUnescape(target)
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusBadRequest {
+					t.Errorf("%s %s status = %d, want 400", method, target, rec.Code)
+				}
+			}
+		}
+		if rec := get("/"+strings.Repeat("a", 128), ""); rec.Code != http.StatusNotFound {
+			t.Errorf("128-byte name: status %d, want 404", rec.Code)
 		}
 	})
 
@@ -180,6 +160,17 @@ func TestDirectUploadAndDownload(t *testing.T) {
 	store := newTestStore(t)
 	h, _ := newTestServer(t, Config{}, store)
 
+	upload := func(method, target, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(method, "http://bin.test"+target, strings.NewReader(body)))
+		return rec
+	}
+	download := func(link string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, link, nil))
+		return rec
+	}
+
 	t.Run("POST form content-type keeps raw body bytes", func(t *testing.T) {
 		payload := "a=1&b=hello%20world&c=foo+bar\n"
 		req := httptest.NewRequest(http.MethodPost, "http://bin.test/", strings.NewReader(payload))
@@ -195,9 +186,7 @@ func TestDirectUploadAndDownload(t *testing.T) {
 			t.Fatalf("unexpected link %q", link)
 		}
 
-		dreq := httptest.NewRequest(http.MethodGet, link, nil)
-		drec := httptest.NewRecorder()
-		h.ServeHTTP(drec, dreq)
+		drec := download(link)
 		if drec.Code != http.StatusOK {
 			t.Fatalf("download status = %d, want 200", drec.Code)
 		}
@@ -206,78 +195,90 @@ func TestDirectUploadAndDownload(t *testing.T) {
 		}
 
 		// Second GET after completion is 404.
-		drec2 := httptest.NewRecorder()
-		h.ServeHTTP(drec2, httptest.NewRequest(http.MethodGet, link, nil))
-		if drec2.Code != http.StatusNotFound {
+		if drec2 := download(link); drec2.Code != http.StatusNotFound {
 			t.Fatalf("second GET after completion status = %d, want 404", drec2.Code)
 		}
 	})
 
-	t.Run("PUT with namespace, extra segments ignored, and special characters", func(t *testing.T) {
+	t.Run("upload paths", func(t *testing.T) {
 		cases := []struct {
 			uploadPath string
-			wantPrefix string
-			listPath   string
+			link       string // exact link, or prefix when random
+			random     bool
+			filename   string // expected Content-Disposition filename, "" = not checked
 		}{
-			{"/secret", "http://bin.test/secret/", "/secret/?list"},
-			{"/secret/", "http://bin.test/secret/", "/secret/?list"},
-			{"/secret/ignored/file.txt", "http://bin.test/secret/", "/secret/?list"},
-			{"/a%2Fb/extra.bin", "http://bin.test/a%2Fb/", "/a%2Fb/?list"},
-			{"/p%20w+1/ignored", "http://bin.test/p%20w+1/", "/p%20w+1/?list"},
+			{"/secret/", "http://bin.test/secret/", true, ""},
+			{"/notes.txt", "http://bin.test/notes.txt", false, "notes.txt"},
+			{"/secret/report.pdf", "http://bin.test/secret/report.pdf", false, "report.pdf"},
+			{"/%61bc", "http://bin.test/abc", false, "abc"},
 		}
-
 		for _, tc := range cases {
 			body := "hello from " + tc.uploadPath
-			req := httptest.NewRequest(http.MethodPut, "http://bin.test"+tc.uploadPath, strings.NewReader(body))
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+			rec := upload(http.MethodPut, tc.uploadPath, body)
 			if rec.Code != http.StatusOK {
 				t.Fatalf("PUT %s status = %d, want 200: %s", tc.uploadPath, rec.Code, rec.Body.String())
 			}
 			link := strings.TrimSpace(rec.Body.String())
-			if !strings.HasPrefix(link, tc.wantPrefix) {
-				t.Fatalf("PUT %s link = %q, want prefix %q", tc.uploadPath, link, tc.wantPrefix)
+			if tc.random && (!strings.HasPrefix(link, tc.link) || len(link) == len(tc.link)) || !tc.random && link != tc.link {
+				t.Fatalf("PUT %s link = %q, want %q (random %v)", tc.uploadPath, link, tc.link, tc.random)
 			}
-
-			// Pipe must not be visible in root namespace.
-			id := strings.TrimPrefix(link, tc.wantPrefix)
-			rootRec := httptest.NewRecorder()
-			h.ServeHTTP(rootRec, httptest.NewRequest(http.MethodGet, "http://bin.test/"+id, nil))
-			if rootRec.Code != http.StatusNotFound {
-				t.Fatalf("cross-namespace root GET /%s status = %d, want 404", id, rootRec.Code)
-			}
-
-			// Visible in namespace list.
-			lrec := httptest.NewRecorder()
-			h.ServeHTTP(lrec, httptest.NewRequest(http.MethodGet, "http://bin.test"+tc.listPath, nil))
-			if lrec.Code != http.StatusOK {
-				t.Fatalf("GET %s status = %d, want 200", tc.listPath, lrec.Code)
-			}
-			var items []listItem
-			if err := json.Unmarshal(lrec.Body.Bytes(), &items); err != nil {
-				t.Fatalf("decode list: %v", err)
-			}
-			found := false
-			for _, it := range items {
-				if it.ID == id && it.URL == link {
-					found = true
+			if tc.random {
+				// A random pipe in a namespace is not reachable from the root.
+				id := strings.TrimPrefix(link, tc.link)
+				if rootRec := download("http://bin.test/" + id); rootRec.Code != http.StatusNotFound {
+					t.Fatalf("root GET /%s status = %d, want 404", id, rootRec.Code)
 				}
 			}
-			if !found {
-				t.Fatalf("pipe %s not found in list %+v", id, items)
+			drec := download(link)
+			if drec.Code != http.StatusOK || drec.Body.String() != body {
+				t.Fatalf("GET %s = %d %q, want 200 %q", link, drec.Code, drec.Body.String(), body)
 			}
-
-			// Download from link succeeds.
-			drec := httptest.NewRecorder()
-			h.ServeHTTP(drec, httptest.NewRequest(http.MethodGet, link, nil))
-			if drec.Code != http.StatusOK {
-				t.Fatalf("GET %s status = %d, want 200", link, drec.Code)
-			}
-			if drec.Body.String() != body {
-				t.Fatalf("GET %s body = %q, want %q", link, drec.Body.String(), body)
+			if tc.filename != "" && !strings.Contains(drec.Header().Get("Content-Disposition"), `filename="`+tc.filename+`"`) {
+				t.Fatalf("GET %s Content-Disposition = %q, want filename %q", link, drec.Header().Get("Content-Disposition"), tc.filename)
 			}
 		}
 	})
+
+	t.Run("a live name is taken until its pipe is gone", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		first := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "http://bin.test/taken", pr))
+			first <- rec
+		}()
+		waitFor(t, func() bool { _, err := store.Lookup("", "taken"); return err == nil })
+
+		if rec := upload(http.MethodPut, "/taken", "second"); rec.Code != http.StatusConflict {
+			t.Fatalf("second upload to a live name: %d, want 409", rec.Code)
+		}
+		if rec := upload(http.MethodPost, "/taken?reserve", ""); rec.Code != http.StatusConflict {
+			t.Fatalf("reserving a live name: %d, want 409", rec.Code)
+		}
+		if _, err := io.WriteString(pw, "first"); err != nil {
+			t.Fatal(err)
+		}
+		pw.Close()
+		<-first
+		if drec := download("http://bin.test/taken"); drec.Body.String() != "first" {
+			t.Fatalf("download of the first upload = %q", drec.Body.String())
+		}
+		if rec := upload(http.MethodPut, "/taken", "again"); rec.Code != http.StatusOK {
+			t.Fatalf("upload after the name was freed: %d, want 200", rec.Code)
+		}
+	})
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not reached")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 func TestEarlyLinkHTTP1FullDuplex(t *testing.T) {
@@ -374,138 +375,85 @@ func TestReservedFlow(t *testing.T) {
 	store := newTestStore(t)
 	h, _ := newTestServer(t, Config{}, store)
 
-	// Invalid size is rejected.
-	badRec := httptest.NewRecorder()
-	h.ServeHTTP(badRec, httptest.NewRequest(http.MethodPost, "http://bin.test/?reserve&size=notanumber", nil))
-	if badRec.Code != http.StatusBadRequest {
-		t.Fatalf("invalid size status = %d, want 400", badRec.Code)
+	do := func(method, target, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(method, "http://bin.test"+target, strings.NewReader(body)))
+		return rec
+	}
+	reserve := func(target string) reserveResponse {
+		t.Helper()
+		rec := do(http.MethodPost, target, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("reserve %s status = %d, want 200: %s", target, rec.Code, rec.Body.String())
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("reserve Cache-Control = %q, want no-store", cc)
+		}
+		var res reserveResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatalf("decode reserve JSON: %v", err)
+		}
+		return res
 	}
 
-	// Reserve in namespace with filename and size.
-	resRec := httptest.NewRecorder()
-	h.ServeHTTP(resRec, httptest.NewRequest(http.MethodPost, "http://bin.test/team/?reserve&name=notes.txt&size=11", nil))
-	if resRec.Code != http.StatusOK {
-		t.Fatalf("reserve status = %d, want 200: %s", resRec.Code, resRec.Body.String())
-	}
-	if cc := resRec.Header().Get("Cache-Control"); cc != "no-store" {
-		t.Fatalf("reserve Cache-Control = %q, want no-store", cc)
+	if rec := do(http.MethodPost, "/?reserve&size=notanumber", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid size status = %d, want 400", rec.Code)
 	}
 
-	var res reserveResponse
-	if err := json.Unmarshal(resRec.Body.Bytes(), &res); err != nil {
-		t.Fatalf("decode reserve JSON: %v", err)
-	}
-	if res.ID == "" || len(res.Token) != 32 || res.URL != "http://bin.test/team/"+res.ID {
-		t.Fatalf("unexpected reserve response: %+v", res)
-	}
+	t.Run("random ID in a namespace", func(t *testing.T) {
+		res := reserve("/team/?reserve&name=notes.txt&size=11")
+		if res.ID == "" || len(res.Token) != 32 || res.URL != "http://bin.test/team/"+res.ID {
+			t.Fatalf("unexpected reserve response: %+v", res)
+		}
+		path := "/team/" + res.ID
 
-	// Wrong token → 403.
-	wrongRec := httptest.NewRecorder()
-	h.ServeHTTP(wrongRec, httptest.NewRequest(http.MethodPut, "http://bin.test/team/?id="+res.ID+"&token=wrong", strings.NewReader("hello world")))
-	if wrongRec.Code != http.StatusForbidden {
-		t.Fatalf("wrong token status = %d, want 403", wrongRec.Code)
-	}
+		if rec := do(http.MethodPut, path+"?token=wrong", "hello world"); rec.Code != http.StatusForbidden {
+			t.Fatalf("wrong token status = %d, want 403", rec.Code)
+		}
+		if rec := do(http.MethodPut, "/team/?token="+res.Token, "x"); rec.Code != http.StatusBadRequest {
+			t.Fatalf("token upload without a name status = %d, want 400", rec.Code)
+		}
+		if rec := do(http.MethodPut, "/team/zzzz?token="+res.Token, "x"); rec.Code != http.StatusNotFound {
+			t.Fatalf("unknown id status = %d, want 404", rec.Code)
+		}
+		// Without the token, the reserved path is taken.
+		if rec := do(http.MethodPut, path, "x"); rec.Code != http.StatusConflict {
+			t.Fatalf("tokenless upload to a reserved path status = %d, want 409", rec.Code)
+		}
 
-	// Missing id → 400; unknown id → 404.
-	noIDRec := httptest.NewRecorder()
-	h.ServeHTTP(noIDRec, httptest.NewRequest(http.MethodPut, "http://bin.test/team/?id=&token="+res.Token, strings.NewReader("x")))
-	if noIDRec.Code != http.StatusBadRequest {
-		t.Fatalf("empty id status = %d, want 400", noIDRec.Code)
-	}
-	missingRec := httptest.NewRecorder()
-	h.ServeHTTP(missingRec, httptest.NewRequest(http.MethodPut, "http://bin.test/team/?id=zzzz&token="+res.Token, strings.NewReader("x")))
-	if missingRec.Code != http.StatusNotFound {
-		t.Fatalf("unknown id status = %d, want 404", missingRec.Code)
-	}
+		up := do(http.MethodPut, path+"?token="+res.Token, "hello world")
+		if up.Code != http.StatusOK || strings.TrimSpace(up.Body.String()) != res.URL {
+			t.Fatalf("reserved upload = %d %q, want 200 %q", up.Code, up.Body.String(), res.URL)
+		}
+		if rec := do(http.MethodPut, path+"?token="+res.Token, "again"); rec.Code != http.StatusConflict {
+			t.Fatalf("duplicate reserved upload status = %d, want 409", rec.Code)
+		}
 
-	// Valid upload → 200 with link.
-	upRec := httptest.NewRecorder()
-	h.ServeHTTP(upRec, httptest.NewRequest(http.MethodPut, "http://bin.test/team/?id="+res.ID+"&token="+res.Token, strings.NewReader("hello world")))
-	if upRec.Code != http.StatusOK {
-		t.Fatalf("reserved upload status = %d, want 200: %s", upRec.Code, upRec.Body.String())
-	}
-	if strings.TrimSpace(upRec.Body.String()) != res.URL {
-		t.Fatalf("reserved upload body = %q, want %q", upRec.Body.String(), res.URL+"\n")
-	}
+		d := do(http.MethodGet, path, "")
+		if d.Code != http.StatusOK || d.Body.String() != "hello world" {
+			t.Fatalf("download = %d %q", d.Code, d.Body.String())
+		}
+		if cd := d.Header().Get("Content-Disposition"); cd != `inline; filename="notes.txt"` {
+			t.Fatalf("Content-Disposition = %q, want inline; filename=\"notes.txt\"", cd)
+		}
+	})
 
-	// Duplicate upload → 409.
-	dupRec := httptest.NewRecorder()
-	h.ServeHTTP(dupRec, httptest.NewRequest(http.MethodPut, "http://bin.test/team/?id="+res.ID+"&token="+res.Token, strings.NewReader("again")))
-	if dupRec.Code != http.StatusConflict {
-		t.Fatalf("duplicate reserved upload status = %d, want 409", dupRec.Code)
-	}
-
-	// Download returns payload and sanitized filename.
-	dRec := httptest.NewRecorder()
-	h.ServeHTTP(dRec, httptest.NewRequest(http.MethodGet, res.URL, nil))
-	if dRec.Code != http.StatusOK {
-		t.Fatalf("download status = %d, want 200", dRec.Code)
-	}
-	if dRec.Body.String() != "hello world" {
-		t.Fatalf("download body = %q, want %q", dRec.Body.String(), "hello world")
-	}
-	if cd := dRec.Header().Get("Content-Disposition"); cd != `inline; filename="notes.txt"` {
-		t.Fatalf("Content-Disposition = %q, want inline; filename=\"notes.txt\"", cd)
-	}
-}
-
-func TestListAndClaimRemovesFromList(t *testing.T) {
-	store := newTestStore(t)
-	h, _ := newTestServer(t, Config{}, store)
-
-	// Empty list encodes as [], not null.
-	rec0 := httptest.NewRecorder()
-	h.ServeHTTP(rec0, httptest.NewRequest(http.MethodGet, "http://bin.test/box/?list", nil))
-	if rec0.Code != http.StatusOK {
-		t.Fatalf("empty list status = %d, want 200", rec0.Code)
-	}
-	if cc := rec0.Header().Get("Cache-Control"); cc != "no-store" {
-		t.Fatalf("list Cache-Control = %q, want no-store", cc)
-	}
-	if strings.TrimSpace(rec0.Body.String()) != "[]" {
-		t.Fatalf("empty list body = %q, want []", rec0.Body.String())
-	}
-
-	// Upload two items.
-	up1 := httptest.NewRecorder()
-	h.ServeHTTP(up1, httptest.NewRequest(http.MethodPut, "http://bin.test/box/", strings.NewReader("first")))
-	link1 := strings.TrimSpace(up1.Body.String())
-	id1 := strings.TrimPrefix(link1, "http://bin.test/box/")
-
-	up2 := httptest.NewRecorder()
-	h.ServeHTTP(up2, httptest.NewRequest(http.MethodPut, "http://bin.test/box/", strings.NewReader("second")))
-	link2 := strings.TrimSpace(up2.Body.String())
-	id2 := strings.TrimPrefix(link2, "http://bin.test/box/")
-
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://bin.test/box/?list", nil))
-	var items []listItem
-	if err := json.Unmarshal(rec.Body.Bytes(), &items); err != nil {
-		t.Fatalf("decode list: %v", err)
-	}
-	if len(items) != 2 || items[0].ID != id1 || items[1].ID != id2 {
-		t.Fatalf("list = %+v, want [%s, %s] oldest first", items, id1, id2)
-	}
-	if items[0].Size != 5 || items[0].Total != 5 || items[0].URL != link1 {
-		t.Fatalf("unexpected first item: %+v", items[0])
-	}
-
-	// Claim first pipe via download; it disappears from list.
-	drec := httptest.NewRecorder()
-	h.ServeHTTP(drec, httptest.NewRequest(http.MethodGet, link1, nil))
-	if drec.Code != http.StatusOK {
-		t.Fatalf("download 1 status = %d, want 200", drec.Code)
-	}
-
-	recAfter := httptest.NewRecorder()
-	h.ServeHTTP(recAfter, httptest.NewRequest(http.MethodGet, "http://bin.test/box/?list", nil))
-	items = nil
-	if err := json.Unmarshal(recAfter.Body.Bytes(), &items); err != nil {
-		t.Fatalf("decode list after claim: %v", err)
-	}
-	if len(items) != 1 || items[0].ID != id2 {
-		t.Fatalf("list after claim = %+v, want only %s", items, id2)
-	}
+	t.Run("chosen name", func(t *testing.T) {
+		res := reserve("/photo.png?reserve&name=ignored.txt&size=5")
+		if res.ID != "photo.png" || res.URL != "http://bin.test/photo.png" {
+			t.Fatalf("unexpected reserve response: %+v", res)
+		}
+		if rec := do(http.MethodPost, "/photo.png?reserve&size=5", ""); rec.Code != http.StatusConflict {
+			t.Fatalf("second reservation of the name status = %d, want 409", rec.Code)
+		}
+		if up := do(http.MethodPut, "/photo.png?token="+res.Token, "hello"); up.Code != http.StatusOK {
+			t.Fatalf("reserved upload status = %d: %s", up.Code, up.Body.String())
+		}
+		d := do(http.MethodGet, "/photo.png", "")
+		if d.Body.String() != "hello" || !strings.Contains(d.Header().Get("Content-Disposition"), `filename="photo.png"`) {
+			t.Fatalf("download = %q, Content-Disposition %q", d.Body.String(), d.Header().Get("Content-Disposition"))
+		}
+	})
 }
 
 func TestConflictDuringTransferAndNotFoundAfter(t *testing.T) {
@@ -525,7 +473,7 @@ func TestConflictDuringTransferAndNotFoundAfter(t *testing.T) {
 	pr, pw := io.Pipe()
 	upDone := make(chan error, 1)
 	go func() {
-		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/?id="+res.ID+"&token="+res.Token, pr)
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/"+res.ID+"?token="+res.Token, pr)
 		resp, err := ts.Client().Do(req)
 		if err != nil {
 			upDone <- err
@@ -610,7 +558,7 @@ func TestHeadDoesNotConsume(t *testing.T) {
 	_ = json.Unmarshal(resRec.Body.Bytes(), &res)
 
 	upRec := httptest.NewRecorder()
-	h.ServeHTTP(upRec, httptest.NewRequest(http.MethodPut, "http://bin.test/?id="+res.ID+"&token="+res.Token, strings.NewReader("12345678")))
+	h.ServeHTTP(upRec, httptest.NewRequest(http.MethodPut, "http://bin.test/"+res.ID+"?token="+res.Token, strings.NewReader("12345678")))
 	if upRec.Code != http.StatusOK {
 		t.Fatalf("upload status = %d", upRec.Code)
 	}
@@ -728,7 +676,7 @@ func TestLimitsMaxActiveAndMaxSize(t *testing.T) {
 		_ = json.Unmarshal(resOK.Body.Bytes(), &r)
 
 		upRes := httptest.NewRecorder()
-		h.ServeHTTP(upRes, httptest.NewRequest(http.MethodPut, "http://bin.test/?id="+r.ID+"&token="+r.Token, strings.NewReader("12345678901")))
+		h.ServeHTTP(upRes, httptest.NewRequest(http.MethodPut, "http://bin.test/"+r.ID+"?token="+r.Token, strings.NewReader("12345678901")))
 		if upRes.Code != http.StatusRequestEntityTooLarge {
 			t.Fatalf("oversized reserved upload status = %d, want 413", upRes.Code)
 		}
@@ -738,81 +686,58 @@ func TestLimitsMaxActiveAndMaxSize(t *testing.T) {
 func TestUploadPasswords(t *testing.T) {
 	store := newTestStore(t)
 	h, _ := newTestServer(t, Config{
-		UploadPasswords: []string{"alpha", "beta/gamma"},
+		UploadPasswords: []string{"alpha", "beta"},
 	}, store)
 
-	// Disallowed uploads and reserves return 403.
-	denied := []struct {
-		method string
-		path   string
-	}{
+	do := func(method, target string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(method, "http://bin.test"+target, strings.NewReader("x")))
+		return rec
+	}
+
+	// Uploads need a listed password as the first segment with more after it.
+	for _, tc := range []struct{ method, target string }{
 		{http.MethodPut, "/"},
 		{http.MethodPost, "/"},
 		{http.MethodPost, "/?reserve"},
+		{http.MethodPut, "/alpha"},
+		{http.MethodPost, "/alpha?reserve"},
+		{http.MethodPut, "/name.txt"},
 		{http.MethodPut, "/wrong/"},
+		{http.MethodPut, "/wrong/name.txt"},
 		{http.MethodPost, "/wrong/?reserve"},
-	}
-	for _, tc := range denied {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(tc.method, "http://bin.test"+tc.path, strings.NewReader("x")))
-		if rec.Code != http.StatusForbidden {
-			t.Errorf("%s %s status = %d, want 403", tc.method, tc.path, rec.Code)
+		{http.MethodPut, "/ALPHA/"},
+	} {
+		if rec := do(tc.method, tc.target); rec.Code != http.StatusForbidden {
+			t.Errorf("%s %s status = %d, want 403", tc.method, tc.target, rec.Code)
 		}
 	}
 
-	// Root HTML and plain-text pages show disabled note with no form.
-	rootHTML := httptest.NewRecorder()
+	// The root page keeps the form and requires the password.
 	req := httptest.NewRequest(http.MethodGet, "http://bin.test/", nil)
 	req.Header.Set("Accept", "text/html")
-	h.ServeHTTP(rootHTML, req)
-	if rootHTML.Code != http.StatusOK {
-		t.Fatalf("GET / HTML status = %d", rootHTML.Code)
+	page := httptest.NewRecorder()
+	h.ServeHTTP(page, req)
+	if body := page.Body.String(); !strings.Contains(body, "<form") || !strings.Contains(body, `id="pw" type="password" autocomplete="off" required`) {
+		t.Errorf("root page should show the form with a required password field:\n%s", body)
 	}
-	if !strings.Contains(rootHTML.Body.String(), "Uploads are disabled here.") {
-		t.Errorf("root HTML missing disabled note")
-	}
-	if strings.Contains(rootHTML.Body.String(), "<form") {
-		t.Errorf("root HTML must not render upload form when disabled")
+	if text := do(http.MethodGet, "/").Body.String(); !strings.Contains(text, "curl -T- http://bin.test/<password>/<name> < file") {
+		t.Errorf("plain-text usage should show password uploads: %q", text)
 	}
 
-	rootText := httptest.NewRecorder()
-	h.ServeHTTP(rootText, httptest.NewRequest(http.MethodGet, "http://bin.test/", nil))
-	if !strings.Contains(rootText.Body.String(), "Uploads are disabled here.") {
-		t.Errorf("root plain-text usage missing disabled note")
-	}
-
-	// Disallowed namespace page shows disabled note and no form.
-	wrongPage := httptest.NewRecorder()
-	h.ServeHTTP(wrongPage, httptest.NewRequest(http.MethodGet, "http://bin.test/wrong/", nil))
-	if !strings.Contains(wrongPage.Body.String(), "Uploads are disabled here.") || strings.Contains(wrongPage.Body.String(), "<form") {
-		t.Errorf("disallowed namespace page should show disabled note without form")
-	}
-
-	// Allowed namespace page shows form without disabled note.
-	okPage := httptest.NewRecorder()
-	h.ServeHTTP(okPage, httptest.NewRequest(http.MethodGet, "http://bin.test/alpha/", nil))
-	if !strings.Contains(okPage.Body.String(), "<form") || strings.Contains(okPage.Body.String(), "Uploads are disabled here.") {
-		t.Errorf("allowed namespace page should render upload form")
-	}
-
-	// Allowed upload, list, and download succeed (including slash in password).
-	up := httptest.NewRecorder()
-	h.ServeHTTP(up, httptest.NewRequest(http.MethodPut, "http://bin.test/beta%2Fgamma/", strings.NewReader("allowed")))
+	// Random and named uploads under a listed password work; downloads need no password list.
+	up := do(http.MethodPut, "/beta/")
 	if up.Code != http.StatusOK {
 		t.Fatalf("allowed upload status = %d, want 200", up.Code)
 	}
-	link := strings.TrimSpace(up.Body.String())
-
-	lrec := httptest.NewRecorder()
-	h.ServeHTTP(lrec, httptest.NewRequest(http.MethodGet, "http://bin.test/beta%2Fgamma/?list", nil))
-	if lrec.Code != http.StatusOK {
-		t.Fatalf("list status = %d, want 200", lrec.Code)
-	}
-
-	drec := httptest.NewRecorder()
-	h.ServeHTTP(drec, httptest.NewRequest(http.MethodGet, link, nil))
-	if drec.Code != http.StatusOK || drec.Body.String() != "allowed" {
+	if drec := do(http.MethodGet, strings.TrimPrefix(strings.TrimSpace(up.Body.String()), "http://bin.test")); drec.Code != http.StatusOK || drec.Body.String() != "x" {
 		t.Fatalf("download status=%d body=%q", drec.Code, drec.Body.String())
+	}
+	if rec := do(http.MethodPut, "/alpha/file.txt"); rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "http://bin.test/alpha/file.txt" {
+		t.Fatalf("named upload under a password = %d %q", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodPost, "/alpha/?reserve"); rec.Code != http.StatusOK {
+		t.Fatalf("reserve under a password = %d", rec.Code)
 	}
 }
 
@@ -886,7 +811,7 @@ func TestDownloadContentTypeDispositionAndSecurityHeaders(t *testing.T) {
 			_ = json.Unmarshal(resRec.Body.Bytes(), &res)
 
 			upRec := httptest.NewRecorder()
-			h.ServeHTTP(upRec, httptest.NewRequest(http.MethodPut, "http://bin.test/?id="+res.ID+"&token="+res.Token, bytes.NewReader(tc.payload)))
+			h.ServeHTTP(upRec, httptest.NewRequest(http.MethodPut, "http://bin.test/"+res.ID+"?token="+res.Token, bytes.NewReader(tc.payload)))
 			if upRec.Code != http.StatusOK {
 				t.Fatalf("upload status = %d: %s", upRec.Code, upRec.Body.String())
 			}
@@ -1034,40 +959,52 @@ func TestLoggingOmitsSecrets(t *testing.T) {
 	h, logBuf := newTestServer(t, Config{}, store)
 
 	secretPW := "S3cr3tNamespacePassword"
-	secretFile := "super-confidential-payroll.txt"
+	secretName := "super-confidential-payroll.txt"
+	secretFile := "picked-file-name.pdf"
 	secretBody := "TOP_SECRET_PAYLOAD_CONTENT_999"
 
-	// Page, reserve, upload, list, head, download, and mistyped password as single-segment GET.
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "http://bin.test/"+secretPW+"/", nil))
+	do := func(method, target, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(method, "http://bin.test"+target, strings.NewReader(body)))
+		return rec
+	}
 
-	resRec := httptest.NewRecorder()
-	h.ServeHTTP(resRec, httptest.NewRequest(http.MethodPost, "http://bin.test/"+secretPW+"/?reserve&name="+secretFile, nil))
+	// Random ID under a password: reserve, upload, head, download.
 	var res reserveResponse
-	_ = json.Unmarshal(resRec.Body.Bytes(), &res)
-
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPut, "http://bin.test/"+secretPW+"/?id="+res.ID+"&token="+res.Token, strings.NewReader(secretBody)))
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "http://bin.test/"+secretPW+"/?list", nil))
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodHead, res.URL, nil))
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, res.URL, nil))
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "http://bin.test/"+secretPW, nil))
+	_ = json.Unmarshal(do(http.MethodPost, "/"+secretPW+"/?reserve&name="+secretFile, "").Body.Bytes(), &res)
+	do(http.MethodPut, "/"+secretPW+"/"+res.ID+"?token="+res.Token, secretBody)
+	do(http.MethodHead, "/"+secretPW+"/"+res.ID, "")
+	do(http.MethodGet, "/"+secretPW+"/"+res.ID, "")
+	// Chosen name under a password: upload and download.
+	do(http.MethodPut, "/"+secretPW+"/"+secretName, secretBody)
+	do(http.MethodGet, "/"+secretPW+"/"+secretName, "")
+	// Misses.
+	do(http.MethodGet, "/"+secretPW+"/", "")
+	do(http.MethodGet, "/"+secretName, "")
 
 	logs := logBuf.String()
-	for _, forbidden := range []string{secretPW, res.Token, secretFile, secretBody} {
+	for _, forbidden := range []string{secretPW, res.Token, secretName, secretFile, secretBody} {
 		if strings.Contains(logs, forbidden) {
 			t.Errorf("logs leaked %q:\n%s", forbidden, logs)
 		}
 	}
+	if !strings.Contains(logs, "id="+res.ID) {
+		t.Errorf("logs should carry the random ID %q:\n%s", res.ID, logs)
+	}
 
 	lines := strings.Split(strings.TrimSpace(logs), "\n")
-	if len(lines) != 7 {
-		t.Fatalf("expected 7 log lines, got %d:\n%s", len(lines), logs)
+	if len(lines) != 8 {
+		t.Fatalf("expected 8 log lines, got %d:\n%s", len(lines), logs)
 	}
 	for i, line := range lines {
-		for _, key := range []string{"method=", "route=", "id=", "ns=", "bytes=", "dur=", "status=", "ip="} {
+		for _, key := range []string{"method=", "route=", "id=", "ns=", "named=", "bytes=", "dur=", "status=", "ip="} {
 			if !strings.Contains(line, key) {
 				t.Errorf("line %d missing %q: %s", i, key, line)
 			}
 		}
+	}
+	if !strings.Contains(lines[4], "named=true") || !strings.Contains(lines[4], `id=""`) {
+		t.Errorf("named upload log line = %s, want named=true and no id", lines[4])
 	}
 }
 
@@ -1086,7 +1023,7 @@ func TestClientDisconnectDuringDownloadKillsPipe(t *testing.T) {
 	pr, pw := io.Pipe()
 	upStatus := make(chan int, 1)
 	go func() {
-		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/?id="+res.ID+"&token="+res.Token, pr)
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/"+res.ID+"?token="+res.Token, pr)
 		resp, err := ts.Client().Do(req)
 		if err != nil {
 			upStatus <- -1
@@ -1329,12 +1266,19 @@ func TestDotNamespacesRejected(t *testing.T) {
 func TestPageQuotesCommandURLs(t *testing.T) {
 	store := newTestStore(t)
 	h, _ := newTestServer(t, Config{}, store)
-	req := httptest.NewRequest(http.MethodGet, "http://bin.test/pro$x/", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://bin.test/", nil)
 	req.Header.Set("Accept", "text/html")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if !strings.Contains(rec.Body.String(), "curl -T- 'http://bin.test/pro$x/'") {
-		t.Fatalf("namespace URL not shell-quoted in page:\n%s", rec.Body.String())
+	for _, want := range []string{
+		"cmd | curl -T- 'http://bin.test'",
+		"curl -T- 'http://bin.test/name' &lt; file",
+		"curl -T- 'http://bin.test/password/' &lt; file",
+		"curl 'http://bin.test/name' &gt; file",
+	} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("page missing %q:\n%s", want, rec.Body.String())
+		}
 	}
 }
 
@@ -1414,7 +1358,7 @@ func TestUnsentBodyDoesNotHoldConnection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		target := "/?id=" + res.ID + "&token=" + res.Token
+		target := "/" + res.ID + "?token=" + res.Token
 		send(t, "PUT", target)
 		deadline := time.Now().Add(2 * time.Second)
 		for {

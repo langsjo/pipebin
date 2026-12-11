@@ -25,9 +25,18 @@ type reserveResponse struct {
 	Token string `json:"token"`
 }
 
-func (s *server) handleDirectUpload(w http.ResponseWriter, r *http.Request, ns string, reqLog *requestLog) {
-	if !s.uploadAllowed(ns) {
-		writeError(w, r, http.StatusForbidden, "uploads disabled")
+// createPipe creates the pipe for an upload to t: at the chosen name, or with a
+// random ID and the given filename when t has no name.
+func (s *server) createPipe(t target, filename string, declared int64) (*pipe.Pipe, error) {
+	if t.name != "" {
+		return s.store.CreateNamed(t.ns, t.name, declared)
+	}
+	return s.store.Create(t.ns, filename, declared)
+}
+
+func (s *server) handleDirectUpload(w http.ResponseWriter, r *http.Request, t target, reqLog *requestLog) {
+	if !s.uploadAllowed(t.ns) {
+		writeError(w, r, http.StatusForbidden, "upload password required")
 		return
 	}
 
@@ -36,14 +45,14 @@ func (s *server) handleDirectUpload(w http.ResponseWriter, r *http.Request, ns s
 		declared = -1
 	}
 
-	p, err := s.store.Create(ns, "", declared)
+	p, err := s.createPipe(t, "", declared)
 	if err != nil {
 		code, msg := pipeErrStatus(err)
 		writeError(w, r, code, msg)
 		return
 	}
-	reqLog.id = p.ID()
-	link := s.pipeLink(r, ns, p.ID())
+	reqLog.setPipe(p)
+	link := s.pipeLink(r, t.ns, p.ID())
 
 	// Enable full-duplex and emit 100 Continue on HTTP/1.1 before writing the
 	// 200 link so net/http keeps reading the request body. Skip 100 Continue
@@ -71,9 +80,9 @@ func (s *server) handleDirectUpload(w http.ResponseWriter, r *http.Request, ns s
 	}
 }
 
-func (s *server) handleReserve(w http.ResponseWriter, r *http.Request, ns string, q url.Values, reqLog *requestLog) {
-	if !s.uploadAllowed(ns) {
-		writeError(w, r, http.StatusForbidden, "uploads disabled")
+func (s *server) handleReserve(w http.ResponseWriter, r *http.Request, t target, q url.Values, reqLog *requestLog) {
+	if !s.uploadAllowed(t.ns) {
+		writeError(w, r, http.StatusForbidden, "upload password required")
 		return
 	}
 
@@ -87,18 +96,17 @@ func (s *server) handleReserve(w http.ResponseWriter, r *http.Request, ns string
 		declared = v
 	}
 
-	name := sanitizeFilename(q.Get("name"))
-	p, err := s.store.Create(ns, name, declared)
+	p, err := s.createPipe(t, sanitizeFilename(q.Get("name")), declared)
 	if err != nil {
 		code, msg := pipeErrStatus(err)
 		writeError(w, r, code, msg)
 		return
 	}
-	reqLog.id = p.ID()
+	reqLog.setPipe(p)
 
 	body, err := json.Marshal(reserveResponse{
 		ID:    p.ID(),
-		URL:   s.pipeLink(r, ns, p.ID()),
+		URL:   s.pipeLink(r, t.ns, p.ID()),
 		Token: p.Token(),
 	})
 	if err != nil {
@@ -113,26 +121,25 @@ func (s *server) handleReserve(w http.ResponseWriter, r *http.Request, ns string
 	_, _ = w.Write(body)
 }
 
-func (s *server) handleReservedUpload(w http.ResponseWriter, r *http.Request, ns string, q url.Values, reqLog *requestLog) {
-	if !s.uploadAllowed(ns) {
-		writeError(w, r, http.StatusForbidden, "uploads disabled")
+// handleReservedUpload uploads the body into the reserved pipe at t's path.
+func (s *server) handleReservedUpload(w http.ResponseWriter, r *http.Request, t target, q url.Values, reqLog *requestLog) {
+	if !s.uploadAllowed(t.ns) {
+		writeError(w, r, http.StatusForbidden, "upload password required")
 		return
 	}
-
-	id := q.Get("id")
-	if id == "" {
-		writeError(w, r, http.StatusBadRequest, "missing id")
+	if t.name == "" {
+		writeError(w, r, http.StatusBadRequest, "missing name")
 		return
 	}
 	token := q.Get("token")
 
-	p, err := s.store.Lookup(ns, id)
+	p, err := s.store.Lookup(t.ns, t.name)
 	if err != nil {
 		code, msg := pipeErrStatus(err)
 		writeError(w, r, code, msg)
 		return
 	}
-	reqLog.id = p.ID()
+	reqLog.setPipe(p)
 
 	if subtle.ConstantTimeCompare([]byte(token), []byte(p.Token())) != 1 {
 		writeError(w, r, http.StatusForbidden, "bad upload token")
@@ -154,7 +161,7 @@ func (s *server) handleReservedUpload(w http.ResponseWriter, r *http.Request, ns
 		return
 	}
 
-	link := s.pipeLink(r, ns, p.ID())
+	link := s.pipeLink(r, t.ns, p.ID())
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -196,7 +203,7 @@ func pipeErrStatus(err error) (int, string) {
 		return http.StatusServiceUnavailable, err.Error()
 	case errors.Is(err, pipe.ErrNotFound):
 		return http.StatusNotFound, err.Error()
-	case errors.Is(err, pipe.ErrBusy), errors.Is(err, pipe.ErrAlreadyStarted):
+	case errors.Is(err, pipe.ErrBusy), errors.Is(err, pipe.ErrAlreadyStarted), errors.Is(err, pipe.ErrNameTaken):
 		return http.StatusConflict, err.Error()
 	case errors.Is(err, pipe.ErrTooLarge):
 		return http.StatusRequestEntityTooLarge, err.Error()

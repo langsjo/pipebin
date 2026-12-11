@@ -228,6 +228,7 @@ func TestParseConfigValidationErrors(t *testing.T) {
 		{"positional arg", []string{"extra"}, nil},
 		{"unknown flag", []string{"-upload-passwords", "secret"}, nil},
 		{"upload passwords without entries", nil, map[string]string{"PIPEBIN_UPLOAD_PASSWORDS": " , "}},
+		{"upload password outside the path character set", nil, map[string]string{"PIPEBIN_UPLOAD_PASSWORDS": "ok,not ok"}},
 	}
 
 	for _, tc := range cases {
