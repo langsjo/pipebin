@@ -108,7 +108,7 @@ progress::-moz-progress-bar { background: var(--fg); }
 </head>
 <body{{if .PasswordRequired}} data-pwreq="1"{{end}}>
 <h1>pipebin</h1>
-<p class="muted">One-time HTTP file relay. Data stays in RAM until downloaded or expired.</p>
+<p class="muted">One-time HTTP file relay</p>
 
 <pre>{{if .PasswordRequired}}cmd | curl -T- '{{.Base}}/password/'
 curl -T- '{{.Base}}/password/name' &lt; file
