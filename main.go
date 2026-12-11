@@ -18,12 +18,6 @@ import (
 	"pipebin/internal/server"
 )
 
-const (
-	readHeaderTimeout = 30 * time.Second
-	idleTimeout       = 2 * time.Minute
-	shutdownTimeout   = 10 * time.Second
-)
-
 func main() {
 	cfg, err := parseConfig(os.Args[1:], os.LookupEnv, os.Stderr)
 	if err != nil {
@@ -71,8 +65,8 @@ func run(cfg Config, logger *slog.Logger) error {
 	srv := &http.Server{
 		Handler:           handler,
 		Protocols:         protocols,
-		ReadHeaderTimeout: readHeaderTimeout,
-		IdleTimeout:       idleTimeout,
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       2 * time.Minute,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
 	// An HTTP/2 stream's write deadline only queues a reset. When the peer
@@ -122,11 +116,10 @@ func run(cfg Config, logger *slog.Logger) error {
 		} else {
 			err = srv.Serve(ln)
 		}
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serveErr <- err
-			return
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
 		}
-		serveErr <- nil
+		serveErr <- err
 	}()
 
 	select {
@@ -134,14 +127,12 @@ func run(cfg Config, logger *slog.Logger) error {
 		return err
 	case <-sigCtx.Done():
 		logger.Info("shutting down")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			logger.Warn("graceful shutdown timed out; closing active transfers", "err", err)
 			store.Close()
 			_ = srv.Close()
-		} else {
-			store.Close()
 		}
 		return <-serveErr
 	}

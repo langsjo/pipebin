@@ -26,93 +26,56 @@ func TestNginxBasicUploads(t *testing.T) {
 	st := startStack(t)
 
 	t.Run("stdin_chunked", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
+		ctx := testCtx(t, 20*time.Second)
 		payload := bytes.Repeat([]byte("stdin upload line\n"), 4096)
-		status, _, body := runCurlStatus(t, ctx, bytes.NewReader(payload),
-			"-k", "--http1.1", "-T", "-", st.baseURL+"/")
-		if status != 200 {
-			t.Fatalf("upload status = %d, body = %q", status, body)
-		}
+		_, body := expectStatus(t, ctx, bytes.NewReader(payload), 200, "-k", "--http1.1", "-T", "-", st.baseURL+"/")
 		link := strings.TrimSpace(string(body))
 		assertLinkPrefix(t, link, st.baseURL+"/")
 
-		dlStatus, _, dlBody := runCurlStatus(t, ctx, nil, "-k", "--http1.1", link)
-		if dlStatus != 200 {
-			t.Fatalf("download status = %d, body = %q", dlStatus, dlBody)
-		}
+		_, dlBody := expectStatus(t, ctx, nil, 200, "-k", "--http1.1", link)
 		if !bytes.Equal(dlBody, payload) {
 			t.Fatalf("downloaded %d bytes (sha256=%s), want %d bytes (sha256=%s)",
 				len(dlBody), sha256Bytes(dlBody), len(payload), sha256Bytes(payload))
 		}
 	})
 
-	t.Run("file_put", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
+	fileUpload := func(t *testing.T, uploadArgs func(string) []string) {
+		ctx := testCtx(t, 20*time.Second)
 		inPath := filepath.Join(t.TempDir(), "upload.dat")
 		wantHash := writeRandomFile(t, inPath, 512<<10)
 
-		status, _, body := runCurlStatus(t, ctx, nil,
-			"-k", "--http1.1", "-T", inPath, st.baseURL+"/")
-		if status != 200 {
-			t.Fatalf("upload status = %d, body = %q", status, body)
-		}
+		args := append([]string{"-k", "--http1.1"}, append(uploadArgs(inPath), st.baseURL+"/")...)
+		_, body := expectStatus(t, ctx, nil, 200, args...)
 		link := strings.TrimSpace(string(body))
 		assertLinkPrefix(t, link, st.baseURL+"/")
 
 		outPath := filepath.Join(t.TempDir(), "downloaded.dat")
-		_, stderr, err := runCurl(t, ctx, nil, "", "-sS", "-f", "-k", "--http1.1", "-o", outPath, link)
-		if err != nil {
+		if _, stderr, err := runCurl(t, ctx, nil, "", "-sS", "-f", "-k", "--http1.1", "-o", outPath, link); err != nil {
 			t.Fatalf("download failed: %v\nstderr: %s", err, stderr)
 		}
 		if gotHash := sha256File(t, outPath); gotHash != wantHash {
 			t.Fatalf("sha256 mismatch: got %s, want %s", gotHash, wantHash)
 		}
+	}
+
+	t.Run("file_put", func(t *testing.T) {
+		fileUpload(t, func(p string) []string { return []string{"-T", p} })
 	})
-
 	t.Run("file_data_binary", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		inPath := filepath.Join(t.TempDir(), "post.dat")
-		wantHash := writeRandomFile(t, inPath, 512<<10)
-
-		status, _, body := runCurlStatus(t, ctx, nil,
-			"-k", "--http1.1", "--data-binary", "@"+inPath, st.baseURL+"/")
-		if status != 200 {
-			t.Fatalf("upload status = %d, body = %q", status, body)
-		}
-		link := strings.TrimSpace(string(body))
-		assertLinkPrefix(t, link, st.baseURL+"/")
-
-		outPath := filepath.Join(t.TempDir(), "downloaded.dat")
-		_, stderr, err := runCurl(t, ctx, nil, "", "-sS", "-f", "-k", "--http1.1", "-o", outPath, link)
-		if err != nil {
-			t.Fatalf("download failed: %v\nstderr: %s", err, stderr)
-		}
-		if gotHash := sha256File(t, outPath); gotHash != wantHash {
-			t.Fatalf("sha256 mismatch: got %s, want %s", gotHash, wantHash)
-		}
+		fileUpload(t, func(p string) []string { return []string{"--data-binary", "@" + p} })
 	})
 }
 
 func TestNginxEarlyLinkAndStreaming(t *testing.T) {
 	t.Parallel()
 	st := startStack(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 60*time.Second)
 
-	part1 := make([]byte, 1<<20)
-	part2 := make([]byte, 1<<20)
-	if _, err := rand.Read(part1); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rand.Read(part2); err != nil {
-		t.Fatal(err)
-	}
+	part1, part2 := make([]byte, 1<<20), make([]byte, 1<<20)
+	_, _ = rand.Read(part1)
+	_, _ = rand.Read(part2)
 
 	up := startCurlStream(t, ctx, true, "-sS", "-k", "--http1.1", "-N", "-T", "-", st.baseURL+"/")
-
 	if _, err := up.stdin.Write(part1); err != nil {
 		t.Fatalf("write part1: %v", err)
 	}
@@ -134,33 +97,25 @@ func TestNginxEarlyLinkAndStreaming(t *testing.T) {
 
 	link := readLineTimeout(t, up.stdout, 10*time.Second)
 	assertLinkPrefix(t, link, st.baseURL+"/")
-
 	select {
 	case <-up.done:
 		t.Fatalf("upload curl exited prematurely while stdin was open: %v\nstderr: %s", up.waitErr, up.stderr.String())
 	default:
 	}
 
-	// Start downloading before the uploader finishes; verify bytes stream through early.
 	dl := startCurlStream(t, ctx, false, "-sS", "-f", "-k", "--http1.1", "-N", link)
-
 	earlyBuf := make([]byte, 64<<10)
 	earlyDone := make(chan error, 1)
-	go func() {
-		_, err := io.ReadFull(dl.stdout, earlyBuf)
-		earlyDone <- err
-	}()
-
+	go func() { _, err := io.ReadFull(dl.stdout, earlyBuf); earlyDone <- err }()
 	select {
 	case err := <-earlyDone:
 		if err != nil {
 			t.Fatalf("read early streamed bytes: %v\nstderr: %s", err, dl.stderr.String())
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatalf("timed out waiting for downloader to receive bytes before upload completed")
+		t.Fatal("timed out waiting for downloader to receive bytes before upload completed")
 	}
 
-	// Upload must still be open until we finish writing part2 and close stdin.
 	select {
 	case <-up.done:
 		t.Fatalf("upload curl exited before stdin closed: %v\nstderr: %s", up.waitErr, up.stderr.String())
@@ -173,20 +128,17 @@ func TestNginxEarlyLinkAndStreaming(t *testing.T) {
 	if err := up.stdin.Close(); err != nil {
 		t.Fatalf("close upload stdin: %v", err)
 	}
-
 	rest, err := io.ReadAll(dl.stdout)
 	if err != nil {
 		t.Fatalf("read remaining download bytes: %v", err)
 	}
 	if err := dl.wait(); err != nil {
-		t.Fatalf("download curl exited with error: %v\nstderr: %s", err, dl.stderr.String())
+		t.Fatalf("download curl failed: %v\nstderr: %s", err, dl.stderr.String())
 	}
 	if err := up.wait(); err != nil {
-		t.Fatalf("upload curl exited with error: %v\nstderr: %s", err, up.stderr.String())
+		t.Fatalf("upload curl failed: %v\nstderr: %s", err, up.stderr.String())
 	}
-
-	got := append(earlyBuf, rest...)
-	want := append(part1, part2...)
+	got, want := append(earlyBuf, rest...), append(part1, part2...)
 	if !bytes.Equal(got, want) {
 		t.Fatalf("streamed payload mismatch: got %d bytes (sha256=%s), want %d bytes (sha256=%s)",
 			len(got), sha256Bytes(got), len(want), sha256Bytes(want))
@@ -195,12 +147,8 @@ func TestNginxEarlyLinkAndStreaming(t *testing.T) {
 
 func TestNginxLargeBackpressure(t *testing.T) {
 	t.Parallel()
-	st := startStack(t,
-		"PIPEBIN_MAX_BUFFER=4MiB",
-		"PIPEBIN_MAX_MEMORY=32MiB",
-	)
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
+	st := startStack(t, "PIPEBIN_MAX_BUFFER=4MiB", "PIPEBIN_MAX_MEMORY=32MiB")
+	ctx := testCtx(t, 90*time.Second)
 
 	inPath := filepath.Join(t.TempDir(), "large.bin")
 	wantHash := writeRandomFile(t, inPath, 24<<20)
@@ -209,28 +157,17 @@ func TestNginxLargeBackpressure(t *testing.T) {
 	link := readLineTimeout(t, up.stdout, 10*time.Second)
 	assertLinkPrefix(t, link, st.baseURL+"/")
 
-	// Without a downloader, backpressure must hold the 24 MiB upload open past 2s.
 	select {
 	case <-up.done:
-		t.Fatalf("upload curl finished early without a downloader (expected backpressure): %v\nstderr: %s", up.waitErr, up.stderr.String())
+		t.Fatalf("upload curl finished early without a downloader: %v\nstderr: %s", up.waitErr, up.stderr.String())
 	case <-time.After(2 * time.Second):
 	}
 
 	outPath := filepath.Join(t.TempDir(), "large-out.bin")
-	_, stderr, err := runCurl(t, ctx, nil, "", "-sS", "-f", "-k", "--http1.1", "-o", outPath, link)
-	if err != nil {
+	if _, stderr, err := runCurl(t, ctx, nil, "", "-sS", "-f", "-k", "--http1.1", "-o", outPath, link); err != nil {
 		t.Fatalf("download 24MiB failed: %v\nstderr: %s", err, stderr)
 	}
-
-	select {
-	case <-up.done:
-		if up.waitErr != nil {
-			t.Fatalf("upload curl exited with error: %v\nstderr: %s", up.waitErr, up.stderr.String())
-		}
-	case <-time.After(15 * time.Second):
-		t.Fatalf("upload curl did not exit after download completed")
-	}
-
+	waitCurlExit(t, up, 15*time.Second, false)
 	if gotHash := sha256File(t, outPath); gotHash != wantHash {
 		t.Fatalf("24MiB sha256 mismatch: got %s, want %s", gotHash, wantHash)
 	}
@@ -238,23 +175,16 @@ func TestNginxLargeBackpressure(t *testing.T) {
 
 func TestNginxIdleOver60s(t *testing.T) {
 	t.Parallel()
-	st := startStack(t,
-		"PIPEBIN_MAX_BUFFER=4MiB",
-		"PIPEBIN_MAX_MEMORY=32MiB",
-		"PIPEBIN_WAIT_TTL=5m",
-	)
+	st := startStack(t, "PIPEBIN_MAX_BUFFER=4MiB", "PIPEBIN_MAX_MEMORY=32MiB", "PIPEBIN_WAIT_TTL=5m")
 
 	const idleWait = 70 * time.Second
-
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	// (1) Large upload blocked on backpressure for 70s with no downloader, then downloaded.
 	go func() {
 		defer wg.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
-		defer cancel()
-
+		ctx := testCtx(t, 150*time.Second)
 		inPath := filepath.Join(t.TempDir(), "idle-large.bin")
 		wantHash := writeRandomFile(t, inPath, 16<<20)
 
@@ -270,8 +200,7 @@ func TestNginxIdleOver60s(t *testing.T) {
 		}
 
 		outPath := filepath.Join(t.TempDir(), "idle-large-out.bin")
-		_, stderr, err := runCurl(t, ctx, nil, "", "-sS", "-f", "-k", "--http1.1", "-o", outPath, link)
-		if err != nil {
+		if _, stderr, err := runCurl(t, ctx, nil, "", "-sS", "-f", "-k", "--http1.1", "-o", outPath, link); err != nil {
 			t.Errorf("download after 70s backpressure idle failed: %v\nstderr: %s", err, stderr)
 			return
 		}
@@ -282,7 +211,7 @@ func TestNginxIdleOver60s(t *testing.T) {
 				return
 			}
 		case <-time.After(15 * time.Second):
-			t.Errorf("upload did not exit after download completed")
+			t.Error("upload did not exit after download completed")
 			return
 		}
 		if gotHash := sha256File(t, outPath); gotHash != wantHash {
@@ -293,9 +222,7 @@ func TestNginxIdleOver60s(t *testing.T) {
 	// (2) Downloader waiting 70s on an uploader whose stdin is held open sending nothing.
 	go func() {
 		defer wg.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
-		defer cancel()
-
+		ctx := testCtx(t, 150*time.Second)
 		up, link, part1 := startCurlStdinAndGetLink(t, ctx, st.baseURL+"/")
 		if link == "" {
 			return
@@ -322,10 +249,7 @@ func TestNginxIdleOver60s(t *testing.T) {
 		}
 
 		part2 := make([]byte, 256<<10)
-		if _, err := rand.Read(part2); err != nil {
-			t.Errorf("rand read part2: %v", err)
-			return
-		}
+		_, _ = rand.Read(part2)
 		if _, err := up.stdin.Write(part2); err != nil {
 			t.Errorf("write payload after 70s idle: %v", err)
 			return
@@ -334,23 +258,20 @@ func TestNginxIdleOver60s(t *testing.T) {
 			t.Errorf("close stdin after 70s idle: %v", err)
 			return
 		}
-
 		gotPart2, err := io.ReadAll(dl.stdout)
 		if err != nil {
 			t.Errorf("read downloader stdout after 70s idle: %v", err)
 			return
 		}
 		if err := dl.wait(); err != nil {
-			t.Errorf("downloader exited with error after 70s idle: %v\nstderr: %s", err, dl.stderr.String())
+			t.Errorf("downloader failed after 70s idle: %v\nstderr: %s", err, dl.stderr.String())
 			return
 		}
 		if err := up.wait(); err != nil {
-			t.Errorf("uploader exited with error after 70s idle: %v\nstderr: %s", err, up.stderr.String())
+			t.Errorf("uploader failed after 70s idle: %v\nstderr: %s", err, up.stderr.String())
 			return
 		}
-		got := append(gotPart1, gotPart2...)
-		want := append(part1, part2...)
-		if !bytes.Equal(got, want) {
+		if got, want := append(gotPart1, gotPart2...), append(part1, part2...); !bytes.Equal(got, want) {
 			t.Errorf("idle downloader payload mismatch: got %d bytes (sha256=%s), want %d bytes (sha256=%s)",
 				len(got), sha256Bytes(got), len(want), sha256Bytes(want))
 		}
@@ -365,8 +286,7 @@ func TestNginxStatusPaths(t *testing.T) {
 	t.Run("second_get_409_and_after_complete_404", func(t *testing.T) {
 		t.Parallel()
 		st := startStack(t)
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
+		ctx := testCtx(t, 60*time.Second)
 
 		up, link, part1 := startCurlStdinAndGetLink(t, ctx, st.baseURL+"/")
 		if link == "" {
@@ -375,20 +295,14 @@ func TestNginxStatusPaths(t *testing.T) {
 		part2 := bytes.Repeat([]byte("B"), 16<<10)
 		assertLinkPrefix(t, link, st.baseURL+"/")
 
-		// Start first downloader and read part1 to prove it has claimed the pipe.
 		dl1 := startCurlStream(t, ctx, false, "-sS", "-f", "-k", "--http1.1", "-N", link)
 		firstChunk := make([]byte, len(part1))
 		if _, err := io.ReadFull(dl1.stdout, firstChunk); err != nil {
 			t.Fatalf("dl1 read first chunk: %v\nstderr: %s", err, dl1.stderr.String())
 		}
 
-		// Second GET while transfer is active must return 409.
-		status2, _, body2 := runCurlStatus(t, ctx, nil, "-k", "--http1.1", link)
-		if status2 != 409 {
-			t.Fatalf("second GET during transfer status = %d, want 409 (body=%q)", status2, body2)
-		}
+		expectStatus(t, ctx, nil, 409, "-k", "--http1.1", link)
 
-		// Finish transfer.
 		if _, err := up.stdin.Write(part2); err != nil {
 			t.Fatal(err)
 		}
@@ -406,44 +320,24 @@ func TestNginxStatusPaths(t *testing.T) {
 			t.Fatalf("upload failed: %v\nstderr: %s", err, up.stderr.String())
 		}
 		if !bytes.Equal(append(firstChunk, rest...), append(part1, part2...)) {
-			t.Fatalf("dl1 payload mismatch")
+			t.Fatal("dl1 payload mismatch")
 		}
-
-		// GET after completion must return 404.
-		status3, _, body3 := runCurlStatus(t, ctx, nil, "-k", "--http1.1", link)
-		if status3 != 404 {
-			t.Fatalf("GET after completion status = %d, want 404 (body=%q)", status3, body3)
-		}
+		expectStatus(t, ctx, nil, 404, "-k", "--http1.1", link)
 	})
 
 	t.Run("bot_ua_403_does_not_consume", func(t *testing.T) {
 		t.Parallel()
 		st := startStack(t)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
+		ctx := testCtx(t, 30*time.Second)
 
 		payload := []byte("secret link preview content\n")
-		status, _, body := runCurlStatus(t, ctx, bytes.NewReader(payload),
-			"-k", "--http1.1", "-T", "-", st.baseURL+"/")
-		if status != 200 {
-			t.Fatalf("upload status = %d, body = %q", status, body)
-		}
+		_, body := expectStatus(t, ctx, bytes.NewReader(payload), 200, "-k", "--http1.1", "-T", "-", st.baseURL+"/")
 		link := strings.TrimSpace(string(body))
 
-		for _, ua := range []string{
-			"Slackbot-LinkExpanding 1.0",
-			"Mozilla/5.0 (compatible; Discordbot/2.0)",
-		} {
-			botStatus, _, botBody := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-A", ua, link)
-			if botStatus != 403 {
-				t.Fatalf("GET with UA %q status = %d, want 403 (body=%q)", ua, botStatus, botBody)
-			}
+		for _, ua := range []string{"Slackbot-LinkExpanding 1.0", "Mozilla/5.0 (compatible; Discordbot/2.0)"} {
+			expectStatus(t, ctx, nil, 403, "-k", "--http1.1", "-A", ua, link)
 		}
-
-		dlStatus, _, dlBody := runCurlStatus(t, ctx, nil, "-k", "--http1.1", link)
-		if dlStatus != 200 {
-			t.Fatalf("GET after bot requests status = %d, want 200 (body=%q)", dlStatus, dlBody)
-		}
+		_, dlBody := expectStatus(t, ctx, nil, 200, "-k", "--http1.1", link)
 		if !bytes.Equal(dlBody, payload) {
 			t.Fatalf("downloaded %q, want %q", dlBody, payload)
 		}
@@ -452,101 +346,57 @@ func TestNginxStatusPaths(t *testing.T) {
 	t.Run("max_active_503", func(t *testing.T) {
 		t.Parallel()
 		st := startStack(t, "PIPEBIN_MAX_ACTIVE=2")
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
+		ctx := testCtx(t, 30*time.Second)
 
-		for i := range 2 {
-			status, _, body := runCurlStatus(t, ctx, strings.NewReader("small\n"),
-				"-k", "--http1.1", "-T", "-", st.baseURL+"/")
-			if status != 200 {
-				t.Fatalf("upload %d status = %d, want 200 (body=%q)", i, status, body)
-			}
+		for range 2 {
+			expectStatus(t, ctx, strings.NewReader("small\n"), 200, "-k", "--http1.1", "-T", "-", st.baseURL+"/")
 		}
-
-		status, _, body := runCurlStatus(t, ctx, strings.NewReader("third\n"),
-			"-k", "--http1.1", "-T", "-", st.baseURL+"/")
-		if status != 503 {
-			t.Fatalf("3rd upload at max_active=2 status = %d, want 503 (body=%q)", status, body)
-		}
+		expectStatus(t, ctx, strings.NewReader("third\n"), 503, "-k", "--http1.1", "-T", "-", st.baseURL+"/")
 
 		// A rejected body much larger than what the server drains must still
 		// reach the client as a 503 through nginx's HTTP/2 upstream.
 		big := filepath.Join(t.TempDir(), "big.bin")
 		writeRandomFile(t, big, 30<<20)
-		for i := range 5 {
-			status, _, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-T", big, st.baseURL+"/")
-			if status != 503 {
-				t.Fatalf("large file upload %d at max_active=2 status = %d, want 503 (body=%q)", i, status, body)
-			}
+		for range 5 {
+			expectStatus(t, ctx, nil, 503, "-k", "--http1.1", "-T", big, st.baseURL+"/")
 			f, err := os.Open(big)
 			if err != nil {
 				t.Fatal(err)
 			}
-			status, _, body = runCurlStatus(t, ctx, f, "-k", "--http1.1", "-T", "-", st.baseURL+"/")
+			expectStatus(t, ctx, f, 503, "-k", "--http1.1", "-T", "-", st.baseURL+"/")
 			f.Close()
-			if status != 503 {
-				t.Fatalf("large stdin upload %d at max_active=2 status = %d, want 503 (body=%q)", i, status, body)
-			}
 		}
 	})
 
 	t.Run("max_memory_503", func(t *testing.T) {
 		t.Parallel()
-		st := startStack(t,
-			"PIPEBIN_MAX_BUFFER=4MiB",
-			"PIPEBIN_MAX_MEMORY=4MiB",
-			"PIPEBIN_MAX_ACTIVE=8",
-		)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
+		st := startStack(t, "PIPEBIN_MAX_BUFFER=4MiB", "PIPEBIN_MAX_MEMORY=4MiB", "PIPEBIN_MAX_ACTIVE=8")
+		ctx := testCtx(t, 30*time.Second)
 
-		// First unknown-size upload reserves the full 4MiB MaxMemory.
-		status1, _, body1 := runCurlStatus(t, ctx, strings.NewReader("first\n"),
-			"-k", "--http1.1", "-T", "-", st.baseURL+"/")
-		if status1 != 200 {
-			t.Fatalf("first upload status = %d, want 200 (body=%q)", status1, body1)
-		}
-
-		// Second unknown-size upload cannot fit its buffer reservation.
-		status2, _, body2 := runCurlStatus(t, ctx, strings.NewReader("second\n"),
-			"-k", "--http1.1", "-T", "-", st.baseURL+"/")
-		if status2 != 503 {
-			t.Fatalf("second upload exceeding max_memory status = %d, want 503 (body=%q)", status2, body2)
-		}
+		expectStatus(t, ctx, strings.NewReader("first\n"), 200, "-k", "--http1.1", "-T", "-", st.baseURL+"/")
+		expectStatus(t, ctx, strings.NewReader("second\n"), 503, "-k", "--http1.1", "-T", "-", st.baseURL+"/")
 	})
 
 	t.Run("head_does_not_consume", func(t *testing.T) {
 		t.Parallel()
 		st := startStack(t)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
+		ctx := testCtx(t, 30*time.Second)
 
 		inPath := filepath.Join(t.TempDir(), "head.txt")
 		payload := []byte("head check payload\n")
 		if err := os.WriteFile(inPath, payload, 0o600); err != nil {
 			t.Fatal(err)
 		}
-
-		status, _, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-T", inPath, st.baseURL+"/")
-		if status != 200 {
-			t.Fatalf("upload status = %d, body = %q", status, body)
-		}
+		_, body := expectStatus(t, ctx, nil, 200, "-k", "--http1.1", "-T", inPath, st.baseURL+"/")
 		link := strings.TrimSpace(string(body))
 
 		for i := range 2 {
-			hStatus, hdrs, _ := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-I", link)
-			if hStatus != 200 {
-				t.Fatalf("HEAD #%d status = %d, want 200", i+1, hStatus)
-			}
+			hdrs, _ := expectStatus(t, ctx, nil, 200, "-k", "--http1.1", "-I", link)
 			if got := hdrs["content-length"]; got != fmt.Sprintf("%d", len(payload)) {
 				t.Fatalf("HEAD #%d Content-Length = %q, want %d", i+1, got, len(payload))
 			}
 		}
-
-		dlStatus, _, dlBody := runCurlStatus(t, ctx, nil, "-k", "--http1.1", link)
-		if dlStatus != 200 {
-			t.Fatalf("GET after HEAD status = %d, want 200", dlStatus)
-		}
+		_, dlBody := expectStatus(t, ctx, nil, 200, "-k", "--http1.1", link)
 		if !bytes.Equal(dlBody, payload) {
 			t.Fatalf("GET body = %q, want %q", dlBody, payload)
 		}
@@ -554,72 +404,40 @@ func TestNginxStatusPaths(t *testing.T) {
 
 	t.Run("wait_ttl_expiry_direct", func(t *testing.T) {
 		t.Parallel()
-		pb := startPipebin(t,
-			"PIPEBIN_WAIT_TTL=3s",
-			"PIPEBIN_MAX_BUFFER=256KiB",
-		)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
+		pb := startPipebin(t, "PIPEBIN_WAIT_TTL=3s", "PIPEBIN_MAX_BUFFER=256KiB")
+		ctx := testCtx(t, 30*time.Second)
 
 		inPath := filepath.Join(t.TempDir(), "expire.bin")
 		writeRandomFile(t, inPath, 4<<20)
-
 		base := "http://" + pb.addr
 		up := startCurlStream(t, ctx, false, "-sS", "--http1.1", "-N", "-T", inPath, base+"/")
 		link := readLineTimeout(t, up.stdout, 10*time.Second)
 		assertLinkPrefix(t, link, base+"/")
 
-		select {
-		case <-up.done:
-			if up.waitErr == nil {
-				t.Fatalf("expected upload curl to exit non-zero on WAIT_TTL expiry, but it exited 0")
-			}
-		case <-time.After(15 * time.Second):
-			t.Fatalf("upload curl did not terminate after WAIT_TTL expiry")
-		}
-
-		status, _, body := runCurlStatus(t, ctx, nil, "--http1.1", link)
-		if status != 404 {
-			t.Fatalf("GET expired link status = %d, want 404 (body=%q)", status, body)
-		}
+		waitCurlExit(t, up, 15*time.Second, true)
+		expectStatus(t, ctx, nil, 404, "--http1.1", link)
 	})
 
 	t.Run("downloader_drop_kills_uploader", func(t *testing.T) {
 		t.Parallel()
-		st := startStack(t,
-			"PIPEBIN_MAX_BUFFER=256KiB",
-			"PIPEBIN_MAX_MEMORY=4MiB",
-		)
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		defer cancel()
+		st := startStack(t, "PIPEBIN_MAX_BUFFER=256KiB", "PIPEBIN_MAX_MEMORY=4MiB")
+		ctx := testCtx(t, 45*time.Second)
 
 		inPath := filepath.Join(t.TempDir(), "drop.bin")
 		writeRandomFile(t, inPath, 16<<20)
-
 		up := startCurlStream(t, ctx, false, "-sS", "-k", "--http1.1", "-N", "-T", inPath, st.baseURL+"/")
 		link := readLineTimeout(t, up.stdout, 10*time.Second)
 		assertLinkPrefix(t, link, st.baseURL+"/")
 
 		dl := startCurlStream(t, ctx, false, "-sS", "-k", "--http1.1", "-N", link)
-		buf := make([]byte, 128<<10)
-		if _, err := io.ReadFull(dl.stdout, buf); err != nil {
+		if _, err := io.ReadFull(dl.stdout, make([]byte, 128<<10)); err != nil {
 			t.Fatalf("read initial 128KiB from downloader: %v\nstderr: %s", err, dl.stderr.String())
 		}
-
-		// Abruptly kill the downloader mid-stream.
 		if err := dl.cmd.Process.Kill(); err != nil {
 			t.Fatalf("kill downloader: %v", err)
 		}
 		<-dl.done
-
-		select {
-		case <-up.done:
-			if up.waitErr == nil {
-				t.Fatalf("expected upload curl to exit non-zero after downloader dropped, but it exited 0")
-			}
-		case <-time.After(15 * time.Second):
-			t.Fatalf("upload curl did not exit after downloader dropped mid-stream")
-		}
+		waitCurlExit(t, up, 15*time.Second, true)
 	})
 }
 
@@ -629,36 +447,28 @@ func TestNginxPaths(t *testing.T) {
 	t.Run("random_named_and_namespaced", func(t *testing.T) {
 		t.Parallel()
 		st := startStack(t)
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		defer cancel()
+		ctx := testCtx(t, 45*time.Second)
 
 		upload := func(target string, payload []byte) string {
 			t.Helper()
-			status, _, body := runCurlStatus(t, ctx, bytes.NewReader(payload), "-k", "--http1.1", "-T", "-", st.baseURL+target)
-			if status != 200 {
-				t.Fatalf("upload to %s status = %d, body = %q", target, status, body)
-			}
+			_, body := expectStatus(t, ctx, bytes.NewReader(payload), 200, "-k", "--http1.1", "-T", "-", st.baseURL+target)
 			return strings.TrimSpace(string(body))
 		}
 		download := func(link string, want []byte) map[string]string {
 			t.Helper()
-			status, hdrs, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", link)
-			if status != 200 || !bytes.Equal(body, want) {
-				t.Fatalf("download %s status=%d body=%q, want %q", link, status, body, want)
+			hdrs, body := expectStatus(t, ctx, nil, 200, "-k", "--http1.1", link)
+			if !bytes.Equal(body, want) {
+				t.Fatalf("download %s body=%q, want %q", link, body, want)
 			}
 			return hdrs
 		}
 
-		// "/<ns>/" gets a random ID under the namespace, unreachable from the root.
 		nsLink := upload("/mysecret/", []byte("namespaced\n"))
 		assertLinkPrefix(t, nsLink, st.baseURL+"/mysecret/")
 		id := strings.TrimPrefix(nsLink, st.baseURL+"/mysecret/")
-		if status, _, _ := runCurlStatus(t, ctx, nil, "-k", "--http1.1", st.baseURL+"/"+id); status != 404 {
-			t.Fatalf("GET /%s from the root status = %d, want 404", id, status)
-		}
+		expectStatus(t, ctx, nil, 404, "-k", "--http1.1", st.baseURL+"/"+id)
 		download(nsLink, []byte("namespaced\n"))
 
-		// "/<name>" and "/<ns>/<name>" are the link itself; the last segment is the filename.
 		for _, target := range []string{"/myfile.txt", "/mysecret/report.txt"} {
 			payload := []byte("named " + target + "\n")
 			if link := upload(target, payload); link != st.baseURL+target {
@@ -670,65 +480,47 @@ func TestNginxPaths(t *testing.T) {
 			}
 		}
 
-		// curl -T file host/ sends PUT /<file>.
 		inPath := filepath.Join(t.TempDir(), "notes.txt")
 		if err := os.WriteFile(inPath, []byte("from a file\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		status, _, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-T", inPath, st.baseURL+"/")
-		if link := strings.TrimSpace(string(body)); status != 200 || link != st.baseURL+"/notes.txt" {
-			t.Fatalf("curl -T notes.txt: status %d link %q", status, link)
+		_, body := expectStatus(t, ctx, nil, 200, "-k", "--http1.1", "-T", inPath, st.baseURL+"/")
+		if link := strings.TrimSpace(string(body)); link != st.baseURL+"/notes.txt" {
+			t.Fatalf("curl -T notes.txt link = %q", link)
 		}
 		download(st.baseURL+"/notes.txt", []byte("from a file\n"))
 
-		// A live name is taken: a reservation holds it, a direct upload gets 409.
-		if status, _, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-X", "POST", st.baseURL+"/held.txt?reserve&size=3"); status != 200 {
-			t.Fatalf("reserve /held.txt status = %d (body=%q)", status, body)
-		}
-		if status, _, body := runCurlStatus(t, ctx, strings.NewReader("abc"), "-k", "--http1.1", "-T", "-", st.baseURL+"/held.txt"); status != 409 {
-			t.Fatalf("upload to a held name status = %d, want 409 (body=%q)", status, body)
-		}
+		expectStatus(t, ctx, nil, 200, "-k", "--http1.1", "-X", "POST", st.baseURL+"/held.txt?reserve&size=3")
+		expectStatus(t, ctx, strings.NewReader("abc"), 409, "-k", "--http1.1", "-T", "-", st.baseURL+"/held.txt")
 
-		// Misses are 404: a page for browsers, text for curl. Namespaces have no listing.
 		for _, target := range []string{"/nothing", "/mysecret/", "/mysecret/?list"} {
-			status, hdrs, _ := runCurlStatus(t, ctx, nil, "-k", "--http1.1", st.baseURL+target)
-			if status != 404 || !strings.HasPrefix(hdrs["content-type"], "text/plain") {
-				t.Fatalf("GET %s = %d %q, want plain 404", target, status, hdrs["content-type"])
+			hdrs, _ := expectStatus(t, ctx, nil, 404, "-k", "--http1.1", st.baseURL+target)
+			if !strings.HasPrefix(hdrs["content-type"], "text/plain") {
+				t.Fatalf("GET %s ct=%q, want text/plain", target, hdrs["content-type"])
 			}
-			status, hdrs, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-H", "Accept: text/html", st.baseURL+target)
-			if status != 404 || !strings.HasPrefix(hdrs["content-type"], "text/html") || !bytes.Contains(body, []byte("Nothing is waiting")) {
-				t.Fatalf("browser GET %s = %d %q, want the HTML 404 page", target, status, hdrs["content-type"])
+			hdrs, body := expectStatus(t, ctx, nil, 404, "-k", "--http1.1", "-H", "Accept: text/html", st.baseURL+target)
+			if !strings.HasPrefix(hdrs["content-type"], "text/html") || !bytes.Contains(body, []byte("Nothing is waiting")) {
+				t.Fatalf("browser GET %s ct=%q, want HTML 404", target, hdrs["content-type"])
 			}
 		}
 
-		// Deeper paths and empty segments are 400.
 		for _, target := range []string{"/a/b/c", "/a/b/", "/a//b", "/a%2Fb"} {
-			status, _, _ := runCurlStatus(t, ctx, strings.NewReader("x"), "-k", "--http1.1", "--path-as-is", "-T", "-", st.baseURL+target)
-			if status != 400 {
-				t.Fatalf("upload to %s status = %d, want 400", target, status)
-			}
+			expectStatus(t, ctx, strings.NewReader("x"), 400, "-k", "--http1.1", "--path-as-is", "-T", "-", st.baseURL+target)
 		}
 	})
 
 	t.Run("restricted_upload_passwords", func(t *testing.T) {
 		t.Parallel()
 		st := startStack(t, "PIPEBIN_UPLOAD_PASSWORDS=a,b")
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
+		ctx := testCtx(t, 30*time.Second)
 
 		for _, target := range []string{"/", "/c/", "/a", "/c/name.txt"} {
-			status, _, body := runCurlStatus(t, ctx, strings.NewReader("nope\n"),
-				"-k", "--http1.1", "-T", "-", st.baseURL+target)
-			if status != 403 {
-				t.Fatalf("upload to %s status = %d, want 403 (body=%q)", target, status, body)
-			}
+			expectStatus(t, ctx, strings.NewReader("nope\n"), 403, "-k", "--http1.1", "-T", "-", st.baseURL+target)
 		}
 
-		// The root page keeps the form and requires the password.
-		pageStatus, _, pageBody := runCurlStatus(t, ctx, nil,
-			"-k", "--http1.1", "-H", "Accept: text/html", st.baseURL+"/")
-		if pageStatus != 200 || !bytes.Contains(pageBody, []byte("<form")) || !bytes.Contains(pageBody, []byte(" required")) {
-			t.Fatalf("root page status %d, want the form with a required password: %q", pageStatus, pageBody)
+		_, pageBody := expectStatus(t, ctx, nil, 200, "-k", "--http1.1", "-H", "Accept: text/html", st.baseURL+"/")
+		if !bytes.Contains(pageBody, []byte("<form")) || !bytes.Contains(pageBody, []byte(" required")) {
+			t.Fatalf("root page missing form with required password")
 		}
 
 		for _, tc := range []struct{ target, prefix string }{
@@ -736,20 +528,16 @@ func TestNginxPaths(t *testing.T) {
 			{"/b/name.txt", st.baseURL + "/b/name.txt"},
 		} {
 			payload := []byte("authorized upload " + tc.target + "\n")
-			status, _, body := runCurlStatus(t, ctx, bytes.NewReader(payload),
-				"-k", "--http1.1", "-T", "-", st.baseURL+tc.target)
-			if status != 200 {
-				t.Fatalf("upload to %s status = %d, want 200 (body=%q)", tc.target, status, body)
-			}
+			_, body := expectStatus(t, ctx, bytes.NewReader(payload), 200, "-k", "--http1.1", "-T", "-", st.baseURL+tc.target)
 			link := strings.TrimSpace(string(body))
 			if strings.HasSuffix(tc.target, "/") {
 				assertLinkPrefix(t, link, tc.prefix)
 			} else if link != tc.prefix {
 				t.Fatalf("upload to %s link = %q, want %q", tc.target, link, tc.prefix)
 			}
-			dlStatus, _, dlBody := runCurlStatus(t, ctx, nil, "-k", "--http1.1", link)
-			if dlStatus != 200 || !bytes.Equal(dlBody, payload) {
-				t.Fatalf("download %s status=%d body=%q", link, dlStatus, dlBody)
+			_, dlBody := expectStatus(t, ctx, nil, 200, "-k", "--http1.1", link)
+			if !bytes.Equal(dlBody, payload) {
+				t.Fatalf("download %s body=%q, want %q", link, dlBody, payload)
 			}
 		}
 	})
@@ -758,8 +546,7 @@ func TestNginxPaths(t *testing.T) {
 func TestNginxReservedUploadFlow(t *testing.T) {
 	t.Parallel()
 	st := startStack(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 45*time.Second)
 
 	payload := []byte("hello wörld payload\n")
 	inPath := filepath.Join(t.TempDir(), "payload.txt")
@@ -768,201 +555,104 @@ func TestNginxReservedUploadFlow(t *testing.T) {
 	}
 
 	reserveURL := fmt.Sprintf("%s/pw/?reserve&name=hello%%20w%%C3%%B6rld.txt&size=%d", st.baseURL, len(payload))
-	status, _, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-X", "POST", reserveURL)
-	if status != 200 {
-		t.Fatalf("reserve status = %d, want 200 (body=%q)", status, body)
-	}
-
+	_, body := expectStatus(t, ctx, nil, 200, "-k", "--http1.1", "-X", "POST", reserveURL)
 	var res struct {
 		ID    string `json:"id"`
 		URL   string `json:"url"`
 		Token string `json:"token"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		t.Fatalf("unmarshal reserve response %q: %v", body, err)
+		t.Fatalf("unmarshal reserve %q: %v", body, err)
 	}
-	if res.ID == "" || res.Token == "" {
-		t.Fatalf("missing id or token in reserve response: %+v", res)
-	}
-	wantURL := st.baseURL + "/pw/" + res.ID
-	if res.URL != wantURL {
-		t.Fatalf("reserve url = %q, want %q", res.URL, wantURL)
+	if res.ID == "" || res.Token == "" || res.URL != st.baseURL+"/pw/"+res.ID {
+		t.Fatalf("unexpected reserve response: %+v", res)
 	}
 
-	// Bad token must return 403.
-	badURL := fmt.Sprintf("%s/pw/%s?token=00000000000000000000000000000000", st.baseURL, res.ID)
-	badStatus, _, badBody := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-T", inPath, badURL)
-	if badStatus != 403 {
-		t.Fatalf("reserved PUT with bad token status = %d, want 403 (body=%q)", badStatus, badBody)
-	}
+	expectStatus(t, ctx, nil, 403, "-k", "--http1.1", "-T", inPath, fmt.Sprintf("%s/pw/%s?token=00000000000000000000000000000000", st.baseURL, res.ID))
+	expectStatus(t, ctx, nil, 200, "-k", "--http1.1", "-T", inPath, fmt.Sprintf("%s/pw/%s?token=%s", st.baseURL, res.ID, res.Token))
 
-	// Valid token PUT with Content-Length succeeds.
-	putURL := fmt.Sprintf("%s/pw/%s?token=%s", st.baseURL, res.ID, res.Token)
-	putStatus, _, putBody := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-T", inPath, putURL)
-	if putStatus != 200 {
-		t.Fatalf("reserved PUT status = %d, want 200 (body=%q)", putStatus, putBody)
-	}
-
-	// Download with curl -OJ in a temp dir and inspect headers + saved filename.
-	dlDir := t.TempDir()
-	hdrFile := filepath.Join(t.TempDir(), "reserved-headers.txt")
-	_, stderr, err := runCurl(t, ctx, nil, dlDir, "-sS", "-f", "-k", "--http1.1", "-D", hdrFile, "-OJ", res.URL)
-	if err != nil {
-		t.Fatalf("curl -OJ failed: %v\nstderr: %s", err, stderr)
-	}
-
-	rawHdr, err := os.ReadFile(hdrFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hdrs := parseFinalHeaders(string(rawHdr))
+	dlDir, hdrs := curlDownloadOJ(t, ctx, res.URL)
 	cd := hdrs["content-disposition"]
-	if !strings.Contains(cd, "filename*=UTF-8''hello%20w%C3%B6rld.txt") &&
-		!strings.Contains(cd, "filename*=utf-8''hello%20w%C3%B6rld.txt") {
-		t.Fatalf("Content-Disposition %q missing UTF-8 filename* for hello wörld.txt", cd)
+	if !strings.Contains(strings.ToLower(cd), "filename*=utf-8''hello%20w%c3%b6rld.txt") {
+		t.Fatalf("Content-Disposition %q missing UTF-8 filename*", cd)
 	}
-
 	entries, err := os.ReadDir(dlDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 {
-		t.Fatalf("expected 1 file saved by curl -OJ, got %d: %v", len(entries), entries)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("curl -OJ entries = (%v, %v), want 1 file", entries, err)
 	}
 	savedName := entries[0].Name()
 	if !strings.HasSuffix(savedName, ".txt") || !strings.HasPrefix(savedName, "hello") {
-		t.Fatalf("unexpected curl -OJ saved filename %q (Content-Disposition: %q)", savedName, cd)
+		t.Fatalf("unexpected saved filename %q (Content-Disposition: %q)", savedName, cd)
 	}
-	savedBytes, err := os.ReadFile(filepath.Join(dlDir, savedName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(savedBytes, payload) {
-		t.Fatalf("saved file content mismatch: got %q, want %q", savedBytes, payload)
+	if savedBytes, err := os.ReadFile(filepath.Join(dlDir, savedName)); err != nil || !bytes.Equal(savedBytes, payload) {
+		t.Fatalf("saved content = (%q, %v), want %q", savedBytes, err, payload)
 	}
 
 	// Reserving a chosen name, as the web UI does when the filename field is set.
-	status, _, body = runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-X", "POST",
+	_, body = expectStatus(t, ctx, nil, 200, "-k", "--http1.1", "-X", "POST",
 		fmt.Sprintf("%s/pw/chosen.txt?reserve&size=%d", st.baseURL, len(payload)))
-	if status != 200 {
-		t.Fatalf("named reserve status = %d (body=%q)", status, body)
-	}
 	if err := json.Unmarshal(body, &res); err != nil {
 		t.Fatal(err)
 	}
 	if res.ID != "chosen.txt" || res.URL != st.baseURL+"/pw/chosen.txt" {
 		t.Fatalf("named reserve response %+v", res)
 	}
-	if status, _, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-T", inPath, res.URL+"?token="+res.Token); status != 200 {
-		t.Fatalf("named reserved PUT status = %d (body=%q)", status, body)
-	}
-	status, hdrs, dl := runCurlStatus(t, ctx, nil, "-k", "--http1.1", res.URL)
-	if status != 200 || !bytes.Equal(dl, payload) || !strings.Contains(hdrs["content-disposition"], `filename="chosen.txt"`) {
-		t.Fatalf("named download status %d body %q Content-Disposition %q", status, dl, hdrs["content-disposition"])
+	expectStatus(t, ctx, nil, 200, "-k", "--http1.1", "-T", inPath, res.URL+"?token="+res.Token)
+	hdrs, dl := expectStatus(t, ctx, nil, 200, "-k", "--http1.1", res.URL)
+	if !bytes.Equal(dl, payload) || !strings.Contains(hdrs["content-disposition"], `filename="chosen.txt"`) {
+		t.Fatalf("named download body=%q cd=%q", dl, hdrs["content-disposition"])
 	}
 }
 
 func TestNginxDownloadHeaders(t *testing.T) {
 	t.Parallel()
 	st := startStack(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
+	ctx := testCtx(t, 45*time.Second)
 
-	// Build a valid 2x2 PNG.
 	var pngBuf bytes.Buffer
 	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
 	img.Set(0, 0, color.RGBA{R: 255, A: 255})
 	if err := png.Encode(&pngBuf, img); err != nil {
 		t.Fatal(err)
 	}
-
-	// Build binary payload that sniffs unambiguously as application/octet-stream.
 	binData := make([]byte, 4096)
-	if _, err := rand.Read(binData); err != nil {
-		t.Fatal(err)
-	}
+	_, _ = rand.Read(binData)
 	copy(binData[:8], []byte{0x00, 0x01, 0x02, 0x03, 0xff, 0xfe, 0xfd, 0xfc})
 
 	cases := []struct {
-		name     string
-		payload  []byte
-		wantType string
-		wantDisp string
-		wantExt  string
+		name, wantType, wantDisp, wantExt string
+		payload                           []byte
 	}{
-		{
-			name:     "text",
-			payload:  []byte("plain text file content\nsecond line\n"),
-			wantType: "text/plain; charset=utf-8",
-			wantDisp: "inline",
-			wantExt:  ".txt",
-		},
-		{
-			name:     "png",
-			payload:  pngBuf.Bytes(),
-			wantType: "image/png",
-			wantDisp: "inline",
-			wantExt:  ".png",
-		},
-		{
-			name:     "binary",
-			payload:  binData,
-			wantType: "application/octet-stream",
-			wantDisp: "attachment",
-			wantExt:  ".bin",
-		},
+		{"text", "text/plain; charset=utf-8", "inline", ".txt", []byte("plain text file content\nsecond line\n")},
+		{"png", "image/png", "inline", ".png", pngBuf.Bytes()},
+		{"binary", "application/octet-stream", "attachment", ".bin", binData},
 	}
-
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			status, _, body := runCurlStatus(t, ctx, bytes.NewReader(tc.payload),
-				"-k", "--http1.1", "-T", "-", st.baseURL+"/")
-			if status != 200 {
-				t.Fatalf("upload status = %d, body = %q", status, body)
-			}
+			_, body := expectStatus(t, ctx, bytes.NewReader(tc.payload), 200, "-k", "--http1.1", "-T", "-", st.baseURL+"/")
 			link := strings.TrimSpace(string(body))
 			assertLinkPrefix(t, link, st.baseURL+"/")
-			id := strings.TrimPrefix(link, st.baseURL+"/")
-			wantFile := id + tc.wantExt
+			wantFile := strings.TrimPrefix(link, st.baseURL+"/") + tc.wantExt
 
-			dlDir := t.TempDir()
-			hdrFile := filepath.Join(t.TempDir(), "hdr.txt")
-			_, stderr, err := runCurl(t, ctx, nil, dlDir, "-sS", "-f", "-k", "--http1.1", "-D", hdrFile, "-OJ", link)
-			if err != nil {
-				t.Fatalf("curl -OJ failed: %v\nstderr: %s", err, stderr)
-			}
-
-			rawHdr, err := os.ReadFile(hdrFile)
-			if err != nil {
-				t.Fatal(err)
-			}
-			hdrs := parseFinalHeaders(string(rawHdr))
-
-			if got := hdrs["content-type"]; got != tc.wantType {
-				t.Fatalf("Content-Type = %q, want %q", got, tc.wantType)
+			dlDir, hdrs := curlDownloadOJ(t, ctx, link)
+			if hdrs["content-type"] != tc.wantType {
+				t.Fatalf("Content-Type = %q, want %q", hdrs["content-type"], tc.wantType)
 			}
 			cd := hdrs["content-disposition"]
 			if !strings.HasPrefix(cd, tc.wantDisp) || !strings.Contains(cd, `filename="`+wantFile+`"`) {
 				t.Fatalf("Content-Disposition = %q, want %s with filename=%q", cd, tc.wantDisp, wantFile)
 			}
-			if got := hdrs["x-content-type-options"]; got != "nosniff" {
-				t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+			for k, want := range map[string]string{
+				"x-content-type-options": "nosniff",
+				"cache-control":          "no-store",
+				"referrer-policy":        "no-referrer",
+			} {
+				if hdrs[k] != want {
+					t.Fatalf("%s = %q, want %q", k, hdrs[k], want)
+				}
 			}
-			if got := hdrs["cache-control"]; got != "no-store" {
-				t.Fatalf("Cache-Control = %q, want no-store", got)
-			}
-			if got := hdrs["referrer-policy"]; got != "no-referrer" {
-				t.Fatalf("Referrer-Policy = %q, want no-referrer", got)
-			}
-
-			savedPath := filepath.Join(dlDir, wantFile)
-			saved, err := os.ReadFile(savedPath)
-			if err != nil {
-				entries, _ := os.ReadDir(dlDir)
-				t.Fatalf("expected curl -OJ to save %s: %v (dir entries: %v)", wantFile, err, entries)
-			}
-			if !bytes.Equal(saved, tc.payload) {
-				t.Fatalf("saved file content mismatch for %s", wantFile)
+			if saved, err := os.ReadFile(filepath.Join(dlDir, wantFile)); err != nil || !bytes.Equal(saved, tc.payload) {
+				t.Fatalf("saved %s: err=%v mismatch=%v", wantFile, err, !bytes.Equal(saved, tc.payload))
 			}
 		})
 	}
@@ -973,15 +663,10 @@ func TestDirectPlaintextAndTLSHTTP2(t *testing.T) {
 
 	t.Run("direct_http1_plaintext", func(t *testing.T) {
 		t.Parallel()
-		pb := startPipebin(t,
-			"PIPEBIN_MAX_BUFFER=2MiB",
-			"PIPEBIN_MAX_MEMORY=16MiB",
-		)
+		pb := startPipebin(t, "PIPEBIN_MAX_BUFFER=2MiB", "PIPEBIN_MAX_MEMORY=16MiB")
 		base := "http://" + pb.addr
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
+		ctx := testCtx(t, 60*time.Second)
 
-		// Stdin upload with early link.
 		up := startCurlStream(t, ctx, true, "-sS", "--http1.1", "-N", "-T", "-", base+"/")
 		part1 := bytes.Repeat([]byte("direct-http1\n"), 2048)
 		part2 := bytes.Repeat([]byte("more-direct-http1\n"), 2048)
@@ -1003,7 +688,6 @@ func TestDirectPlaintextAndTLSHTTP2(t *testing.T) {
 		}()
 		link := readLineTimeout(t, up.stdout, 10*time.Second)
 		assertLinkPrefix(t, link, base+"/")
-
 		select {
 		case <-up.done:
 			t.Fatalf("direct stdin upload exited before stdin closed: %v\nstderr: %s", up.waitErr, up.stderr.String())
@@ -1018,23 +702,18 @@ func TestDirectPlaintextAndTLSHTTP2(t *testing.T) {
 		if err := up.wait(); err != nil {
 			t.Fatalf("direct stdin upload failed: %v\nstderr: %s", err, up.stderr.String())
 		}
-
-		dlStatus, _, dlBody := runCurlStatus(t, ctx, nil, "--http1.1", link)
-		if dlStatus != 200 || !bytes.Equal(dlBody, append(part1, part2...)) {
-			t.Fatalf("direct stdin download mismatch: status=%d len=%d", dlStatus, len(dlBody))
+		if _, dlBody := expectStatus(t, ctx, nil, 200, "--http1.1", link); !bytes.Equal(dlBody, append(part1, part2...)) {
+			t.Fatalf("direct stdin download mismatch: len=%d", len(dlBody))
 		}
 
-		// Large file >= 2x buffer byte-exact.
 		inPath := filepath.Join(t.TempDir(), "direct-large.bin")
 		wantHash := writeRandomFile(t, inPath, 8<<20)
-
 		up2 := startCurlStream(t, ctx, false, "-sS", "--http1.1", "-N", "-T", inPath, base+"/")
 		link2 := readLineTimeout(t, up2.stdout, 10*time.Second)
 		assertLinkPrefix(t, link2, base+"/")
 
 		outPath := filepath.Join(t.TempDir(), "direct-large-out.bin")
-		_, stderr, err := runCurl(t, ctx, nil, "", "-sS", "-f", "--http1.1", "-o", outPath, link2)
-		if err != nil {
+		if _, stderr, err := runCurl(t, ctx, nil, "", "-sS", "-f", "--http1.1", "-o", outPath, link2); err != nil {
 			t.Fatalf("direct large download failed: %v\nstderr: %s", err, stderr)
 		}
 		if err := up2.wait(); err != nil {
@@ -1048,79 +727,39 @@ func TestDirectPlaintextAndTLSHTTP2(t *testing.T) {
 	t.Run("direct_http2_tls", func(t *testing.T) {
 		t.Parallel()
 		certPath, keyPath := generateSelfSignedCert(t, t.TempDir())
-		pb := startPipebin(t,
-			"PIPEBIN_TLS_CERT="+certPath,
-			"PIPEBIN_TLS_KEY="+keyPath,
-		)
+		pb := startPipebin(t, "PIPEBIN_TLS_CERT="+certPath, "PIPEBIN_TLS_KEY="+keyPath)
 		base := "https://" + pb.addr
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
+		ctx := testCtx(t, 20*time.Second)
 
-		// Stdin upload over HTTP/2 TLS.
+		h2RoundTrip := func(stdin io.Reader, targetArg string) string {
+			t.Helper()
+			out, stderr, err := runCurl(t, ctx, stdin, "", "-sS", "-f", "-k", "--http2", "-T", targetArg, "-w", "%{http_version}", base+"/")
+			if err != nil {
+				t.Fatalf("http2 upload failed: %v\nstderr: %s", err, stderr)
+			}
+			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+			if len(lines) < 2 || strings.TrimSpace(lines[len(lines)-1]) != "2" {
+				t.Fatalf("unexpected http2 upload output: %q", out)
+			}
+			link := strings.TrimSpace(lines[0])
+			assertLinkPrefix(t, link, base+"/")
+
+			dlOut := filepath.Join(t.TempDir(), "h2.out")
+			dlVer, stderr, err := runCurl(t, ctx, nil, "", "-sS", "-f", "-k", "--http2", "-o", dlOut, "-w", "%{http_version}", link)
+			if err != nil || strings.TrimSpace(string(dlVer)) != "2" {
+				t.Fatalf("http2 download = (ver=%q, err=%v)\nstderr: %s", dlVer, err, stderr)
+			}
+			return dlOut
+		}
+
 		stdinPayload := bytes.Repeat([]byte("http2-tls-stdin\n"), 4096)
-		out, stderr, err := runCurl(t, ctx, bytes.NewReader(stdinPayload), "",
-			"-sS", "-f", "-k", "--http2", "-T", "-", "-w", "%{http_version}", base+"/")
-		if err != nil {
-			t.Fatalf("http2 stdin upload failed: %v\nstderr: %s", err, stderr)
-		}
-		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-		if len(lines) < 2 {
-			t.Fatalf("unexpected http2 stdin upload output: %q", out)
-		}
-		link := strings.TrimSpace(lines[0])
-		ver := strings.TrimSpace(lines[len(lines)-1])
-		if ver != "2" {
-			t.Fatalf("upload http_version = %q, want 2", ver)
-		}
-		assertLinkPrefix(t, link, base+"/")
-
-		dlOut := filepath.Join(t.TempDir(), "h2-stdin.out")
-		dlVer, stderr, err := runCurl(t, ctx, nil, "",
-			"-sS", "-f", "-k", "--http2", "-o", dlOut, "-w", "%{http_version}", link)
-		if err != nil {
-			t.Fatalf("http2 stdin download failed: %v\nstderr: %s", err, stderr)
-		}
-		if strings.TrimSpace(string(dlVer)) != "2" {
-			t.Fatalf("download http_version = %q, want 2", dlVer)
-		}
-		gotBytes, err := os.ReadFile(dlOut)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(gotBytes, stdinPayload) {
-			t.Fatalf("http2 stdin payload mismatch: got %d bytes, want %d", len(gotBytes), len(stdinPayload))
+		if got, err := os.ReadFile(h2RoundTrip(bytes.NewReader(stdinPayload), "-")); err != nil || !bytes.Equal(got, stdinPayload) {
+			t.Fatalf("http2 stdin mismatch: len=%d err=%v", len(got), err)
 		}
 
-		// File upload over HTTP/2 TLS.
 		inPath := filepath.Join(t.TempDir(), "h2-file.bin")
 		wantHash := writeRandomFile(t, inPath, 2<<20)
-
-		out, stderr, err = runCurl(t, ctx, nil, "",
-			"-sS", "-f", "-k", "--http2", "-T", inPath, "-w", "%{http_version}", base+"/")
-		if err != nil {
-			t.Fatalf("http2 file upload failed: %v\nstderr: %s", err, stderr)
-		}
-		lines = strings.Split(strings.TrimSpace(string(out)), "\n")
-		if len(lines) < 2 {
-			t.Fatalf("unexpected http2 file upload output: %q", out)
-		}
-		link2 := strings.TrimSpace(lines[0])
-		ver2 := strings.TrimSpace(lines[len(lines)-1])
-		if ver2 != "2" {
-			t.Fatalf("file upload http_version = %q, want 2", ver2)
-		}
-		assertLinkPrefix(t, link2, base+"/")
-
-		dlOut2 := filepath.Join(t.TempDir(), "h2-file.out")
-		dlVer2, stderr, err := runCurl(t, ctx, nil, "",
-			"-sS", "-f", "-k", "--http2", "-o", dlOut2, "-w", "%{http_version}", link2)
-		if err != nil {
-			t.Fatalf("http2 file download failed: %v\nstderr: %s", err, stderr)
-		}
-		if strings.TrimSpace(string(dlVer2)) != "2" {
-			t.Fatalf("file download http_version = %q, want 2", dlVer2)
-		}
-		if gotHash := sha256File(t, dlOut2); gotHash != wantHash {
+		if gotHash := sha256File(t, h2RoundTrip(nil, inPath)); gotHash != wantHash {
 			t.Fatalf("http2 file sha256 mismatch: got %s, want %s", gotHash, wantHash)
 		}
 	})
@@ -1133,12 +772,27 @@ func assertLinkPrefix(t *testing.T, link, prefix string) {
 	}
 }
 
+func waitCurlExit(t *testing.T, cs *curlStream, timeout time.Duration, wantErr bool) {
+	t.Helper()
+	select {
+	case <-cs.done:
+		if wantErr && cs.waitErr == nil {
+			t.Fatalf("expected curl to exit non-zero, but it exited 0")
+		}
+		if !wantErr && cs.waitErr != nil {
+			t.Fatalf("curl exited with error: %v\nstderr: %s", cs.waitErr, cs.stderr.String())
+		}
+	case <-time.After(timeout):
+		t.Fatalf("curl did not exit within %s", timeout)
+	}
+}
+
 // startCurlStdinAndGetLink starts a chunked stdin upload via curl -T - and
 // feeds 64 KiB chunks periodically until curl's blocking fread(stdin) yields
 // to its event loop and prints the early link line.
-func startCurlStdinAndGetLink(t *testing.T, ctx context.Context, url string) (*curlStream, string, []byte) {
+func startCurlStdinAndGetLink(t *testing.T, ctx context.Context, targetURL string) (*curlStream, string, []byte) {
 	t.Helper()
-	up := startCurlStream(t, ctx, true, "-sS", "-k", "--http1.1", "-N", "-T", "-", url)
+	up := startCurlStream(t, ctx, true, "-sS", "-k", "--http1.1", "-N", "-T", "-", targetURL)
 
 	type lineRes struct {
 		line string
@@ -1158,16 +812,12 @@ func startCurlStdinAndGetLink(t *testing.T, ctx context.Context, url string) (*c
 	defer ticker.Stop()
 
 	for {
-		if _, err := rand.Read(chunk); err != nil {
-			t.Errorf("rand read: %v", err)
-			return up, "", nil
-		}
+		_, _ = rand.Read(chunk)
 		if _, err := up.stdin.Write(chunk); err != nil {
 			t.Errorf("write stdin chunk: %v", err)
 			return up, "", nil
 		}
 		sent = append(sent, chunk...)
-
 		select {
 		case res := <-lineCh:
 			if res.err != nil {
@@ -1186,42 +836,27 @@ func startCurlStdinAndGetLink(t *testing.T, ctx context.Context, url string) (*c
 func TestNginxIdleAndExpiryRelease(t *testing.T) {
 	t.Parallel()
 
-	// A pipe that expires while its downloader waits for data must still
-	// answer that downloader with 410 through nginx.
 	t.Run("expired_reservation_410", func(t *testing.T) {
 		t.Parallel()
 		st := startStack(t, "PIPEBIN_WAIT_TTL=1s")
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
+		ctx := testCtx(t, 30*time.Second)
 
-		status, _, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-X", "POST", st.baseURL+"/?reserve")
-		if status != 200 {
-			t.Fatalf("reserve status = %d (body=%q)", status, body)
-		}
+		_, body := expectStatus(t, ctx, nil, 200, "-k", "--http1.1", "-X", "POST", st.baseURL+"/?reserve")
 		var res struct{ URL string }
 		if err := json.Unmarshal(body, &res); err != nil {
 			t.Fatal(err)
 		}
-		status, _, body = runCurlStatus(t, ctx, nil, "-k", "--http1.1", res.URL)
-		if status != 410 {
-			t.Fatalf("GET on expired reservation status = %d, want 410 (body=%q)", status, body)
-		}
+		expectStatus(t, ctx, nil, 410, "-k", "--http1.1", res.URL)
 	})
 
-	// A downloader that stops reading is cut by the idle timeout: its
-	// handler returns and the slot is released.
 	t.Run("stalled_downloader_released", func(t *testing.T) {
 		t.Parallel()
 		st := startStack(t, "PIPEBIN_IDLE_TIMEOUT=1s", "PIPEBIN_MAX_BUFFER=32MiB", "PIPEBIN_MAX_MEMORY=32MiB")
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
+		ctx := testCtx(t, 60*time.Second)
 
 		in := filepath.Join(t.TempDir(), "in.bin")
 		writeRandomFile(t, in, 32<<20)
-		status, _, body := runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-T", in, st.baseURL+"/")
-		if status != 200 {
-			t.Fatalf("upload status = %d (body=%q)", status, body)
-		}
+		_, body := expectStatus(t, ctx, nil, 200, "-k", "--http1.1", "-T", in, st.baseURL+"/")
 		link, err := url.Parse(strings.TrimSpace(string(body)))
 		if err != nil {
 			t.Fatal(err)
@@ -1243,9 +878,6 @@ func TestNginxIdleAndExpiryRelease(t *testing.T) {
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		status, _, body = runCurlStatus(t, ctx, nil, "-k", "--http1.1", "-X", "POST", st.baseURL+"/?reserve")
-		if status != 200 {
-			t.Fatalf("reserve after idle kill status = %d (body=%q)", status, body)
-		}
+		expectStatus(t, ctx, nil, 200, "-k", "--http1.1", "-X", "POST", st.baseURL+"/?reserve")
 	})
 }

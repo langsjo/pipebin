@@ -6,14 +6,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// Errors returned by Store and Pipe. The server maps them to HTTP statuses:
-// ErrTooManyActive/ErrNoMemory → 503, ErrNotFound → 404, ErrBusy → 409,
-// ErrAlreadyStarted → 409, ErrNameTaken → 409, ErrTooLarge → 413.
 var (
 	ErrTooManyActive  = errors.New("too many active pipes")
 	ErrNoMemory       = errors.New("memory limit reached")
@@ -27,43 +25,38 @@ var (
 	ErrIdle           = errors.New("no data moved within idle timeout")
 )
 
-// MinBuffer is the buffer used for declared sizes below it, unless MaxBuffer
-// is smaller still.
-const MinBuffer = 64 << 10
+const (
+	// MinBuffer is the buffer used for declared sizes below it, unless MaxBuffer
+	// is smaller still.
+	MinBuffer = 64 << 10
+	SniffLen  = 512
+)
 
-// SniffLen is the number of leading bytes used to detect the content type.
-const SniffLen = 512
-
-// Config sets the store limits.
 type Config struct {
-	MaxBuffer int64         // per-pipe buffer cap in bytes
-	MaxActive int           // maximum live pipes (reserved, uploading, waiting or transferring)
-	MaxMemory int64         // sum of all pipe buffer reservations
-	MaxSize   int64         // maximum upload size in bytes; 0 = unlimited
-	WaitTTL   time.Duration // time from Create until both a downloader and an upload must have started
-	// IdleTimeout kills a transfer that has both sides attached when no bytes
-	// move for this long; 0 disables it.
-	IdleTimeout time.Duration
-	IDLength    int // minimum ID length; grows automatically when crowded
+	MaxBuffer   int64
+	MaxActive   int
+	MaxMemory   int64
+	MaxSize     int64 // 0 = unlimited
+	WaitTTL     time.Duration
+	IdleTimeout time.Duration // 0 disables
+	IDLength    int           // minimum; grows when IDs of that length are crowded
 }
 
-// Info describes a pipe for HEAD responses.
 type Info struct {
-	Name    string // filename; "<id>" until the extension is known when no name was given
-	Size    int64  // bytes received so far
-	Total   int64  // total size once the upload has started and its length is known, else -1
+	Name    string
+	Size    int64
+	Total   int64 // total size once the upload has started and its length is known, else -1
 	Claimed bool
 }
 
-// Meta is what a downloader needs to send response headers.
 type Meta struct {
-	Name        string // final filename, e.g. "ab12.txt" or the uploader-supplied name
-	ContentType string // detected or derived from the name's extension, e.g. "text/plain; charset=utf-8", "image/png"
-	Total       int64  // total size if known, else -1
+	Name        string
+	ContentType string
+	Total       int64
 }
 
-// Store holds all live pipes, keyed by their path: "<id>" in the root
-// namespace or "<ns>/<id>". Random IDs and chosen names share that key space.
+// Store holds all live pipes, keyed by "<id>" in the root namespace or
+// "<ns>/<id>". Random IDs and chosen names share that key space.
 // Store.mu and Pipe.mu are never held at the same time to prevent lock-order deadlocks.
 type Store struct {
 	cfg Config
@@ -82,7 +75,6 @@ func pathKey(ns, id string) string {
 	return ns + "/" + id
 }
 
-// NewStore returns an empty store.
 func NewStore(cfg Config) *Store {
 	if cfg.MaxBuffer <= 0 {
 		cfg.MaxBuffer = 64 << 20
@@ -97,7 +89,6 @@ func NewStore(cfg Config) *Store {
 	}
 }
 
-// Close kills all pipes and stops timers.
 func (s *Store) Close() {
 	s.mu.Lock()
 	s.closed = true
@@ -112,21 +103,14 @@ func (s *Store) Close() {
 	}
 }
 
-// Create allocates a pipe with a random ID in namespace ns ("" = root).
-//
-// name is the uploader-supplied filename ("" = derive "<id>.<ext>" from the
-// sniffed content). declared is the expected size or -1 when unknown; it sets
-// the buffer reservation to min(MaxBuffer, max(declared, MinBuffer)), or
-// MaxBuffer when unknown. Returns ErrTooManyActive, ErrNoMemory or ErrTooLarge
-// (declared > MaxSize). The WaitTTL timer starts here: if the pipe has not
-// been both claimed and uploaded to in time, it is killed with ErrExpired.
+// Create allocates a pipe with a random ID in namespace ns ("" = root). name
+// "" derives "<id>.<ext>" from the sniffed content. declared (-1 = unknown)
+// sets the buffer reservation to min(MaxBuffer, max(declared, MinBuffer)), or
+// MaxBuffer when unknown. The WaitTTL timer starts here.
 func (s *Store) Create(ns, name string, declared int64) (*Pipe, error) {
 	return s.create(ns, "", name, declared)
 }
 
-// CreateNamed allocates a pipe at the chosen path ns/id ("" ns = root), with
-// id also as its filename. Returns ErrNameTaken while another live pipe holds
-// that path; otherwise it behaves like Create.
 func (s *Store) CreateNamed(ns, id string, declared int64) (*Pipe, error) {
 	return s.create(ns, id, id, declared)
 }
@@ -183,7 +167,6 @@ func (s *Store) create(ns, fixedID, name string, declared int64) (*Pipe, error) 
 		random:  fixedID == "",
 		token:   randomToken(),
 		cap:     bufCap,
-		maxSize: s.cfg.MaxSize,
 		hasName: name != "",
 		name:    name,
 		total:   total,
@@ -215,7 +198,7 @@ func (s *Store) create(ns, fixedID, name string, declared int64) (*Pipe, error) 
 }
 
 func (s *Store) remove(p *Pipe) {
-	key := pathKey(p.ns, p.id)
+	key := p.Path()
 	s.mu.Lock()
 	if cur, ok := s.pipes[key]; ok && cur == p {
 		delete(s.pipes, key)
@@ -228,7 +211,6 @@ func (s *Store) remove(p *Pipe) {
 	s.mu.Unlock()
 }
 
-// Lookup finds a pipe by namespace and ID or name.
 func (s *Store) Lookup(ns, id string) (*Pipe, error) {
 	s.mu.Lock()
 	p := s.pipes[pathKey(ns, id)]
@@ -240,7 +222,6 @@ func (s *Store) Lookup(ns, id string) (*Pipe, error) {
 	return p, nil
 }
 
-// Stats reports the live pipe count and reserved buffer bytes.
 func (s *Store) Stats() (active int, reserved int64) {
 	s.mu.Lock()
 	active = len(s.pipes)
@@ -249,16 +230,14 @@ func (s *Store) Stats() (active int, reserved int64) {
 	return active, reserved
 }
 
-// Pipe is one transfer.
 type Pipe struct {
 	// Immutable after Create.
 	store   *Store
 	id      string
 	ns      string
-	random  bool // id was generated rather than chosen by the uploader
+	random  bool
 	token   string
 	cap     int64
-	maxSize int64
 	hasName bool
 
 	done     chan struct{}
@@ -287,24 +266,15 @@ type Pipe struct {
 	err           error
 }
 
-// ID returns the pipe's ID: a random ID, or the name chosen at CreateNamed.
-func (p *Pipe) ID() string { return p.id }
+func (p *Pipe) ID() string            { return p.id }
+func (p *Pipe) Path() string          { return pathKey(p.ns, p.id) }
+func (p *Pipe) Random() bool          { return p.random }
+func (p *Pipe) Token() string         { return p.token }
+func (p *Pipe) Done() <-chan struct{} { return p.done }
 
-// Random reports whether the ID was generated by Create.
-func (p *Pipe) Random() bool { return p.random }
-
-// Token returns the secret that authorizes Upload for a reserved pipe.
-func (p *Pipe) Token() string { return p.token }
-
-// Info returns a snapshot of the pipe's state.
 func (p *Pipe) Info() Info {
 	p.mu.Lock()
-	info := p.infoLocked()
-	p.mu.Unlock()
-	return info
-}
-
-func (p *Pipe) infoLocked() Info {
+	defer p.mu.Unlock()
 	return Info{
 		Name:    p.name,
 		Size:    p.received,
@@ -313,11 +283,6 @@ func (p *Pipe) infoLocked() Info {
 	}
 }
 
-// Done is closed when the pipe is killed or removed after a full transfer.
-func (p *Pipe) Done() <-chan struct{} { return p.done }
-
-// Err returns why the pipe was killed (ErrExpired, ErrKilled, ErrTooLarge, an
-// uploader read error, ...), or nil while live or after a completed transfer.
 func (p *Pipe) Err() error {
 	p.mu.Lock()
 	err := p.err
@@ -325,22 +290,29 @@ func (p *Pipe) Err() error {
 	return err
 }
 
-// Kill aborts the pipe: blocked Upload and Reader calls return, the pipe is
-// removed from the store and its memory released. Safe to call repeatedly.
 func (p *Pipe) Kill(err error) {
 	if err == nil {
 		err = ErrKilled
 	}
-	p.finish(err)
-}
-
-func (p *Pipe) finish(err error) {
 	p.mu.Lock()
 	p.finishLocked(err)
 	p.mu.Unlock()
+	p.cleanup()
+}
 
+func (p *Pipe) cleanup() {
 	p.store.remove(p)
 	p.doneOnce.Do(func() { close(p.done) })
+}
+
+func (p *Pipe) closedErrLocked() error {
+	if p.err != nil {
+		return p.err
+	}
+	if p.removed {
+		return ErrKilled
+	}
+	return nil
 }
 
 func (p *Pipe) finishLocked(err error) {
@@ -376,9 +348,7 @@ func (p *Pipe) expire() {
 	}
 	p.finishLocked(ErrExpired)
 	p.mu.Unlock()
-
-	p.store.remove(p)
-	p.doneOnce.Do(func() { close(p.done) })
+	p.cleanup()
 }
 
 // startTransferLocked replaces the WaitTTL timer with the idle timer once
@@ -413,9 +383,7 @@ func (p *Pipe) checkIdle() {
 	}
 	p.finishLocked(ErrIdle)
 	p.mu.Unlock()
-
-	p.store.remove(p)
-	p.doneOnce.Do(func() { close(p.done) })
+	p.cleanup()
 }
 
 func (p *Pipe) broadcastLocked() {
@@ -427,10 +395,8 @@ func (p *Pipe) feedSniffLocked(data []byte) {
 	if p.metaReady {
 		return
 	}
-	need := SniffLen - len(p.sniff)
-	if need > 0 {
-		take := min(len(data), need)
-		p.sniff = append(p.sniff, data[:take]...)
+	if need := SniffLen - len(p.sniff); need > 0 {
+		p.sniff = append(p.sniff, data[:min(len(data), need)]...)
 	}
 	if len(p.sniff) >= SniffLen {
 		p.finalizeMetaLocked()
@@ -441,7 +407,7 @@ func (p *Pipe) finalizeMetaLocked() {
 	if p.metaReady {
 		return
 	}
-	ct := sniffContentType(p.sniff)
+	ct := http.DetectContentType(p.sniff)
 	p.contentType = ct
 	if !p.hasName {
 		p.name = p.id + extForContentType(ct)
@@ -451,33 +417,25 @@ func (p *Pipe) finalizeMetaLocked() {
 }
 
 // Upload copies r into the pipe until EOF. Only the first call proceeds;
-// later calls return ErrAlreadyStarted. size is the body's Content-Length or
-// -1. When the buffer is full, Upload stops reading from r (backpressure)
-// until the downloader drains it. Upload returns promptly with the pipe's
-// error when the pipe is killed while it waits on the buffer; a Read blocked
-// on the network is the caller's to interrupt (the server watches Done and
-// sets a read deadline). A read error other than io.EOF, exceeding MaxSize,
-// or ctx ending kills the pipe. On success the pipe stays in the store until
-// a downloader has read everything or the WaitTTL expires.
+// later calls return ErrAlreadyStarted. When the buffer is full, Upload stops
+// reading from r until the downloader drains it. A Read blocked on the network
+// is the caller's to interrupt (the server watches Done and sets a read
+// deadline). On success the pipe stays in the store until a downloader has
+// read everything or the WaitTTL expires.
 func (p *Pipe) Upload(ctx context.Context, r io.Reader, size int64) (int64, error) {
 	p.mu.Lock()
 	if p.uploadStarted {
 		p.mu.Unlock()
 		return 0, ErrAlreadyStarted
 	}
-	if p.err != nil {
-		err := p.err
+	if err := p.closedErrLocked(); err != nil {
 		p.mu.Unlock()
 		p.store.remove(p)
 		return 0, err
 	}
-	if p.removed {
-		p.mu.Unlock()
-		p.store.remove(p)
-		return 0, ErrKilled
-	}
 	p.uploadStarted = true
-	if p.maxSize > 0 && size > p.maxSize {
+	maxSize := p.store.cfg.MaxSize
+	if maxSize > 0 && size > maxSize {
 		p.mu.Unlock()
 		p.Kill(ErrTooLarge)
 		return 0, p.Err()
@@ -488,27 +446,16 @@ func (p *Pipe) Upload(ctx context.Context, r io.Reader, size int64) (int64, erro
 	p.startTransferLocked()
 	p.mu.Unlock()
 
-	if err := ctx.Err(); err != nil {
-		p.Kill(err)
-		return 0, p.Err()
-	}
-
 	var scratch []byte
 	var written int64
 
 	for {
 		p.mu.Lock()
 		for {
-			if p.err != nil {
-				err := p.err
+			if err := p.closedErrLocked(); err != nil {
 				p.mu.Unlock()
 				p.store.remove(p)
 				return written, err
-			}
-			if p.removed {
-				p.mu.Unlock()
-				p.store.remove(p)
-				return written, ErrKilled
 			}
 			if err := ctx.Err(); err != nil {
 				p.mu.Unlock()
@@ -536,9 +483,9 @@ func (p *Pipe) Upload(ctx context.Context, r io.Reader, size int64) (int64, erro
 		p.mu.Unlock()
 
 		toRead := min(avail, defaultChunkSize)
-		if p.maxSize > 0 {
+		if maxSize > 0 {
 			// Read at most one byte past MaxSize so an oversize stream is caught immediately.
-			if rest := p.maxSize - written; rest < toRead {
+			if rest := maxSize - written; rest < toRead {
 				toRead = rest + 1
 			}
 		}
@@ -548,7 +495,7 @@ func (p *Pipe) Upload(ctx context.Context, r io.Reader, size int64) (int64, erro
 		}
 
 		n, readErr := r.Read(scratch[:int(toRead)])
-		if n > 0 && p.maxSize > 0 && written+int64(n) > p.maxSize {
+		if n > 0 && maxSize > 0 && written+int64(n) > maxSize {
 			p.Kill(ErrTooLarge)
 			return written, p.Err()
 		}
@@ -558,16 +505,10 @@ func (p *Pipe) Upload(ctx context.Context, r io.Reader, size int64) (int64, erro
 		}
 
 		p.mu.Lock()
-		if p.err != nil {
-			err := p.err
+		if err := p.closedErrLocked(); err != nil {
 			p.mu.Unlock()
 			p.store.remove(p)
 			return written, err
-		}
-		if p.removed {
-			p.mu.Unlock()
-			p.store.remove(p)
-			return written, ErrKilled
 		}
 		if err := ctx.Err(); err != nil {
 			p.mu.Unlock()
@@ -598,9 +539,6 @@ func (p *Pipe) Upload(ctx context.Context, r io.Reader, size int64) (int64, erro
 	}
 }
 
-// Claim attaches the single downloader. Returns ErrBusy if a downloader is
-// already attached and ErrNotFound if the pipe is gone. The WaitTTL timer
-// stops once the pipe is claimed and its upload has started.
 func (p *Pipe) Claim() (*Reader, error) {
 	p.mu.Lock()
 	if p.removed {
@@ -617,7 +555,6 @@ func (p *Pipe) Claim() (*Reader, error) {
 	return &Reader{pipe: p}, nil
 }
 
-// Reader is the downloader's side of a pipe.
 type Reader struct {
 	pipe *Pipe
 }
@@ -675,9 +612,6 @@ func (p *Pipe) metaTotalLocked() int64 {
 	return p.total
 }
 
-// Read reads buffered bytes, blocking until data arrives. Returns io.EOF after
-// the upload completed and everything was read, or the pipe's error if it was
-// killed.
 func (r *Reader) Read(b []byte) (int, error) {
 	p := r.pipe
 	p.mu.Lock()
@@ -692,18 +626,7 @@ func (r *Reader) Read(b []byte) (int, error) {
 			p.mu.Unlock()
 			return 0, ErrKilled
 		}
-		if p.buf.size > 0 {
-			if len(b) == 0 {
-				p.mu.Unlock()
-				return 0, nil
-			}
-			n := p.buf.read(b)
-			p.lastActive = time.Now()
-			p.broadcastLocked()
-			p.mu.Unlock()
-			return n, nil
-		}
-		if p.uploadDone {
+		if p.buf.size == 0 && p.uploadDone {
 			p.readerEOF = true
 			p.mu.Unlock()
 			return 0, io.EOF
@@ -711,6 +634,13 @@ func (r *Reader) Read(b []byte) (int, error) {
 		if len(b) == 0 {
 			p.mu.Unlock()
 			return 0, nil
+		}
+		if p.buf.size > 0 {
+			n := p.buf.read(b)
+			p.lastActive = time.Now()
+			p.broadcastLocked()
+			p.mu.Unlock()
+			return n, nil
 		}
 		ch := p.notify
 		p.mu.Unlock()
@@ -720,9 +650,9 @@ func (r *Reader) Read(b []byte) (int, error) {
 	}
 }
 
-// Close detaches the downloader. If the transfer did not reach io.EOF the pipe
-// is killed with ErrKilled (no resume); otherwise it is removed from the store.
-// Close may be called concurrently with a blocked Meta or Read and unblocks it.
+// Close detaches the downloader. A transfer that did not reach io.EOF is
+// killed (there is no resume). Close may run concurrently with a blocked Meta
+// or Read and unblocks it.
 func (r *Reader) Close() error {
 	p := r.pipe
 	p.mu.Lock()
@@ -735,8 +665,6 @@ func (r *Reader) Close() error {
 		}
 	}
 	p.mu.Unlock()
-
-	p.store.remove(p)
-	p.doneOnce.Do(func() { close(p.done) })
+	p.cleanup()
 	return nil
 }

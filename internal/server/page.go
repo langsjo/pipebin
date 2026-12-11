@@ -28,15 +28,15 @@ var (
 )
 
 type pageData struct {
-	Base             string       // link base like "https://host" (for usage commands)
-	PasswordRequired bool         // uploads need a namespace from PIPEBIN_UPLOAD_PASSWORDS
-	Icon             template.URL // data: URI of the favicon
+	Base             string
+	PasswordRequired bool
+	Icon             template.URL
 }
 
 func (s *server) handlePage(w http.ResponseWriter, r *http.Request) {
 	data := pageData{
 		Base:             s.baseURL(r),
-		PasswordRequired: len(s.cfg.UploadPasswords) > 0,
+		PasswordRequired: len(s.passwords) > 0,
 		Icon:             iconDataURI,
 	}
 	w.Header().Set("Vary", "Accept")
@@ -81,13 +81,13 @@ func writeHTML(w http.ResponseWriter, r *http.Request, code int, tmpl *template.
 }
 
 func acceptsHTML(accept string) bool {
-	for _, part := range strings.Split(accept, ",") {
+	for part := range strings.SplitSeq(accept, ",") {
 		media, params, _ := strings.Cut(part, ";")
 		if !strings.EqualFold(strings.TrimSpace(media), "text/html") {
 			continue
 		}
 		rejected := false
-		for _, param := range strings.Split(params, ";") {
+		for param := range strings.SplitSeq(params, ";") {
 			k, v, ok := strings.Cut(param, "=")
 			if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
 				if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q <= 0 {

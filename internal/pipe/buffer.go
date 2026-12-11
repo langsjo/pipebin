@@ -24,11 +24,7 @@ type chunkBuf struct {
 }
 
 func newChunkBuf(capacity int64) chunkBuf {
-	c := int(min(capacity, defaultChunkSize))
-	if c < 1 {
-		c = 1
-	}
-	return chunkBuf{chunkCap: c, limit: capacity}
+	return chunkBuf{chunkCap: max(int(min(capacity, defaultChunkSize)), 1), limit: capacity}
 }
 
 // held is the memory the queued data occupies: the unread bytes plus the
@@ -66,14 +62,12 @@ func (b *chunkBuf) write(p []byte) {
 			c := b.nextChunk()
 			if b.tail == nil {
 				b.head = c
-				b.tail = c
 			} else {
 				b.tail.next = c
-				b.tail = c
 			}
+			b.tail = c
 		}
-		free := cap(b.tail.data) - len(b.tail.data)
-		n := min(len(p), free)
+		n := min(len(p), cap(b.tail.data)-len(b.tail.data))
 		b.tail.data = append(b.tail.data, p[:n]...)
 		p = p[n:]
 		b.size += int64(n)
@@ -105,17 +99,5 @@ func (b *chunkBuf) read(p []byte) int {
 }
 
 func (b *chunkBuf) reset() {
-	for _, list := range []*chunk{b.head, b.free} {
-		for c := list; c != nil; {
-			next := c.next
-			c.data = nil
-			c.next = nil
-			c = next
-		}
-	}
-	b.head = nil
-	b.tail = nil
-	b.free = nil
-	b.size = 0
-	b.allocated = 0
+	*b = chunkBuf{chunkCap: b.chunkCap, limit: b.limit}
 }

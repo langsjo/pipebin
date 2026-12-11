@@ -1,7 +1,6 @@
 package server
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -75,8 +74,7 @@ func (s *server) handleDownload(w http.ResponseWriter, r *http.Request, t target
 
 	pr, err := p.Claim()
 	if err != nil {
-		code, msg := pipeErrStatus(err)
-		writeError(w, r, code, msg)
+		writePipeError(w, r, err, http.StatusBadRequest, "upload failed")
 		return
 	}
 
@@ -110,40 +108,20 @@ func (s *server) handleDownload(w http.ResponseWriter, r *http.Request, t target
 
 	meta, err := pr.Meta(r.Context())
 	if err != nil {
-		code := http.StatusBadGateway
-		msg := "transfer failed"
-		switch {
-		case errors.Is(err, pipe.ErrTooLarge):
-			code, msg = http.StatusRequestEntityTooLarge, err.Error()
-		case errors.Is(err, pipe.ErrExpired), errors.Is(err, pipe.ErrIdle), errors.Is(err, pipe.ErrKilled):
-			code, msg = http.StatusGone, err.Error()
-		case errors.Is(err, pipe.ErrNotFound):
-			code, msg = http.StatusNotFound, err.Error()
-		}
-		writeError(w, r, code, msg)
+		writePipeError(w, r, err, http.StatusBadGateway, "transfer failed")
 		return
 	}
 
-	name := meta.Name
-	if name == "" {
-		name = p.ID()
-	}
-	setDownloadHeaders(w.Header(), name, meta.ContentType, meta.Total)
+	setDownloadHeaders(w.Header(), meta.Name, meta.ContentType, meta.Total)
 	streaming.Store(true)
 	w.WriteHeader(http.StatusOK)
 	_ = rc.Flush()
 
 	buf := make([]byte, 32*1024)
-	var total int64
 	for {
 		n, rerr := pr.Read(buf)
 		if n > 0 {
-			wn, werr := w.Write(buf[:n])
-			total += int64(wn)
-			if werr != nil {
-				reqLog.bytes = total
-				reqLog.bytesSet = true
-				_ = pr.Close()
+			if _, werr := w.Write(buf[:n]); werr != nil {
 				panic(http.ErrAbortHandler)
 			}
 			_ = rc.Flush()
@@ -152,14 +130,9 @@ func (s *server) handleDownload(w http.ResponseWriter, r *http.Request, t target
 			break
 		}
 		if rerr != nil {
-			reqLog.bytes = total
-			reqLog.bytesSet = true
-			_ = pr.Close()
 			panic(http.ErrAbortHandler)
 		}
 	}
-	reqLog.bytes = total
-	reqLog.bytesSet = true
 }
 
 func (s *server) handleHead(w http.ResponseWriter, r *http.Request, t target, reqLog *requestLog) {
@@ -180,15 +153,7 @@ func (s *server) handleHead(w http.ResponseWriter, r *http.Request, t target, re
 	if ext := path.Ext(info.Name); ext != "" {
 		rawCT = mime.TypeByExtension(ext)
 	}
-	if rawCT == "" {
-		rawCT = "application/octet-stream"
-	}
-
-	name := info.Name
-	if name == "" {
-		name = p.ID()
-	}
-	setDownloadHeaders(w.Header(), name, rawCT, info.Total)
+	setDownloadHeaders(w.Header(), info.Name, rawCT, info.Total)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -224,21 +189,11 @@ func setDownloadHeaders(h http.Header, name, rawCT string, total int64) {
 	h.Set("Referrer-Policy", "no-referrer")
 }
 
-func isTextType(mediaType string) bool {
-	if strings.HasPrefix(mediaType, "text/") {
-		return true
-	}
-	switch mediaType {
-	case "application/json", "application/xml", "application/javascript":
-		return true
-	}
-	if strings.HasSuffix(mediaType, "+json") {
-		return true
-	}
-	if strings.HasSuffix(mediaType, "+xml") && mediaType != "image/svg+xml" {
-		return true
-	}
-	return false
+func isTextType(mt string) bool {
+	return strings.HasPrefix(mt, "text/") ||
+		mt == "application/json" || mt == "application/xml" || mt == "application/javascript" ||
+		strings.HasSuffix(mt, "+json") ||
+		(strings.HasSuffix(mt, "+xml") && mt != "image/svg+xml")
 }
 
 func contentDisposition(disp, name string) string {
@@ -249,10 +204,7 @@ func contentDisposition(disp, name string) string {
 	ascii.Grow(len(name))
 	needExt := false
 	for _, r := range name {
-		if r < 0x20 || r > 0x7e {
-			ascii.WriteByte('_')
-			needExt = true
-		} else if r == '"' || r == '\\' {
+		if r < 0x20 || r > 0x7e || r == '"' || r == '\\' {
 			ascii.WriteByte('_')
 			needExt = true
 		} else {
@@ -271,7 +223,7 @@ func rfc5987Encode(s string) string {
 	b.Grow(len(s) * 2)
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if isRFC5987AttrChar(c) {
+		if ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || strings.IndexByte("!#$&+-.^_`|~", c) >= 0 {
 			b.WriteByte(c)
 		} else {
 			b.WriteByte('%')
@@ -282,21 +234,7 @@ func rfc5987Encode(s string) string {
 	return b.String()
 }
 
-func isRFC5987AttrChar(c byte) bool {
-	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
-		return true
-	}
-	switch c {
-	case '!', '#', '$', '&', '+', '-', '.', '^', '_', '`', '|', '~':
-		return true
-	}
-	return false
-}
-
 func isBotUA(ua string) bool {
-	if ua == "" {
-		return false
-	}
 	lower := strings.ToLower(ua)
 	for _, bot := range botUserAgents {
 		if strings.Contains(lower, bot) {

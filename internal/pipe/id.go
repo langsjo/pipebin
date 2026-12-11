@@ -10,31 +10,24 @@ const (
 	idAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
 	// Largest multiple of len(idAlphabet) (36) within [0, 256) for rejection sampling.
 	maxUnbiasedByte = 36 * (256 / 36)
-	tokenBytes      = 16
 )
 
 // chooseIDLength returns the shortest length >= minLen where adding one ID keeps
 // occupancy at or below 50% of the 36^length space.
 func chooseIDLength(minLen int, lenCounts map[int]int) int {
-	l := minLen
-	if l < 1 {
-		l = 1
-	}
+	l := max(minLen, 1)
 	// 36^l / 2 = 18 * 36^(l-1); stop multiplying once it would overflow int.
 	half := 18
-	overflow := false
 	for i := 1; i < l; i++ {
 		if half > math.MaxInt/36 {
-			overflow = true
-			break
+			return l
 		}
 		half *= 36
 	}
-	for !overflow && lenCounts[l] >= half {
+	for lenCounts[l] >= half {
 		l++
 		if half > math.MaxInt/36 {
-			overflow = true
-			break
+			return l
 		}
 		half *= 36
 	}
@@ -44,11 +37,8 @@ func chooseIDLength(minLen int, lenCounts map[int]int) int {
 func randomID(length int) string {
 	out := make([]byte, length)
 	buf := make([]byte, max(length*2, 16))
-	filled := 0
-	for filled < length {
-		if _, err := rand.Read(buf); err != nil {
-			panic(err)
-		}
+	for filled := 0; filled < length; {
+		_, _ = rand.Read(buf)
 		for _, b := range buf {
 			if int(b) >= maxUnbiasedByte {
 				continue
@@ -64,9 +54,7 @@ func randomID(length int) string {
 }
 
 func randomToken() string {
-	var raw [tokenBytes]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		panic(err)
-	}
+	var raw [16]byte
+	_, _ = rand.Read(raw[:])
 	return hex.EncodeToString(raw[:])
 }

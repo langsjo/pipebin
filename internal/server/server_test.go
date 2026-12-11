@@ -28,7 +28,6 @@ func newTestStore(t *testing.T, opts ...func(*pipe.Config)) *pipe.Store {
 		MaxBuffer: 1 << 20,
 		MaxActive: 8,
 		MaxMemory: 16 << 20,
-		MaxSize:   0,
 		WaitTTL:   10 * time.Second,
 		IDLength:  4,
 	}
@@ -43,13 +42,47 @@ func newTestStore(t *testing.T, opts ...func(*pipe.Config)) *pipe.Store {
 func newTestServer(t *testing.T, cfg Config, store *pipe.Store) (http.Handler, *bytes.Buffer) {
 	t.Helper()
 	var buf bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	return New(cfg, store, logger), &buf
+	return New(cfg, store, slog.New(slog.NewTextHandler(&buf, nil))), &buf
+}
+
+func doReq(h http.Handler, method, target string, body io.Reader) *httptest.ResponseRecorder {
+	if !strings.Contains(target, "://") {
+		target = "http://bin.test" + target
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(method, target, body))
+	return rec
+}
+
+func reservePipe(t *testing.T, h http.Handler, target string) reserveResponse {
+	t.Helper()
+	rec := doReq(h, http.MethodPost, target, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reserve %s status = %d, want 200: %s", target, rec.Code, rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("reserve Cache-Control = %q, want no-store", cc)
+	}
+	var res reserveResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode reserve JSON: %v", err)
+	}
+	return res
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not reached")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 func TestRoutingAndMethods(t *testing.T) {
-	store := newTestStore(t)
-	h, _ := newTestServer(t, Config{}, store)
+	h, _ := newTestServer(t, Config{}, newTestStore(t))
 
 	get := func(target, accept string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, "http://bin.test"+target, nil)
@@ -63,35 +96,23 @@ func TestRoutingAndMethods(t *testing.T) {
 
 	t.Run("root HTML page", func(t *testing.T) {
 		rec := get("/", "text/html,application/xhtml+xml")
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200", rec.Code)
-		}
-		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
-			t.Fatalf("Content-Type = %q, want text/html", ct)
-		}
-		if v := rec.Header().Get("Vary"); v != "Accept" {
-			t.Fatalf("Vary = %q, want Accept", v)
+		if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") || rec.Header().Get("Vary") != "Accept" {
+			t.Fatalf("status=%d ct=%q vary=%q", rec.Code, rec.Header().Get("Content-Type"), rec.Header().Get("Vary"))
 		}
 		body := rec.Body.String()
 		if !strings.Contains(html.UnescapeString(body), `href="data:image/svg+xml;base64,`) {
-			t.Errorf("missing embedded favicon data URI in:\n%s", body)
+			t.Errorf("missing embedded favicon data URI")
 		}
-		if !strings.Contains(body, `id="pw"`) || strings.Contains(body, "required") {
-			t.Errorf("want an optional password field on the open root page")
-		}
-		if !strings.Contains(body, `id="name"`) {
-			t.Errorf("missing filename field")
+		if !strings.Contains(body, `id="pw"`) || strings.Contains(body, "required") || !strings.Contains(body, `id="name"`) {
+			t.Errorf("unexpected form fields on open root page")
 		}
 	})
 
 	t.Run("root plain-text usage without text/html Accept", func(t *testing.T) {
 		for _, accept := range []string{"", "*/*", "application/json", "text/html;q=0"} {
 			rec := get("/", accept)
-			if rec.Code != http.StatusOK {
-				t.Fatalf("Accept=%q status = %d, want 200", accept, rec.Code)
-			}
-			if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
-				t.Fatalf("Accept=%q Content-Type = %q, want text/plain", accept, ct)
+			if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/plain") {
+				t.Fatalf("Accept=%q: %d %q, want 200 text/plain", accept, rec.Code, rec.Header().Get("Content-Type"))
 			}
 			if !strings.Contains(rec.Body.String(), "curl -T- http://bin.test/<name> < file") {
 				t.Errorf("Accept=%q usage missing named upload: %q", accept, rec.Body.String())
@@ -108,7 +129,7 @@ func TestRoutingAndMethods(t *testing.T) {
 			rec = get(target, "text/html")
 			if rec.Code != http.StatusNotFound || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") ||
 				!strings.Contains(rec.Body.String(), "Nothing is waiting at this link") {
-				t.Errorf("GET %s from a browser: %d %q, want the HTML 404 page", target, rec.Code, rec.Header().Get("Content-Type"))
+				t.Errorf("GET %s from a browser: %d %q, want HTML 404", target, rec.Code, rec.Header().Get("Content-Type"))
 			}
 		}
 	})
@@ -134,22 +155,13 @@ func TestRoutingAndMethods(t *testing.T) {
 
 	t.Run("unsupported methods are 405", func(t *testing.T) {
 		for _, method := range []string{http.MethodDelete, http.MethodPatch, http.MethodOptions} {
-			req := httptest.NewRequest(method, "http://bin.test/", nil)
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
-			if rec.Code != http.StatusMethodNotAllowed {
-				t.Errorf("%s / status = %d, want 405", method, rec.Code)
-			}
-			if rec.Header().Get("Allow") == "" {
-				t.Errorf("%s / missing Allow header", method)
+			rec := doReq(h, method, "/", nil)
+			if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") == "" {
+				t.Errorf("%s /: status=%d allow=%q", method, rec.Code, rec.Header().Get("Allow"))
 			}
 		}
-
 		for _, method := range []string{http.MethodGet, http.MethodPut} {
-			req := httptest.NewRequest(method, "http://bin.test/?reserve", nil)
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
-			if rec.Code != http.StatusMethodNotAllowed {
+			if rec := doReq(h, method, "/?reserve", nil); rec.Code != http.StatusMethodNotAllowed {
 				t.Errorf("%s /?reserve status = %d, want 405", method, rec.Code)
 			}
 		}
@@ -160,76 +172,54 @@ func TestDirectUploadAndDownload(t *testing.T) {
 	store := newTestStore(t)
 	h, _ := newTestServer(t, Config{}, store)
 
-	upload := func(method, target, body string) *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(method, "http://bin.test"+target, strings.NewReader(body)))
-		return rec
-	}
-	download := func(link string) *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, link, nil))
-		return rec
-	}
-
 	t.Run("POST form content-type keeps raw body bytes", func(t *testing.T) {
 		payload := "a=1&b=hello%20world&c=foo+bar\n"
 		req := httptest.NewRequest(http.MethodPost, "http://bin.test/", strings.NewReader(payload))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
-
 		if rec.Code != http.StatusOK {
-			t.Fatalf("upload status = %d, want 200: %s", rec.Code, rec.Body.String())
+			t.Fatalf("upload status = %d: %s", rec.Code, rec.Body.String())
 		}
 		link := strings.TrimSpace(rec.Body.String())
 		if !strings.HasPrefix(link, "http://bin.test/") {
 			t.Fatalf("unexpected link %q", link)
 		}
-
-		drec := download(link)
-		if drec.Code != http.StatusOK {
-			t.Fatalf("download status = %d, want 200", drec.Code)
+		if drec := doReq(h, http.MethodGet, link, nil); drec.Code != http.StatusOK || drec.Body.String() != payload {
+			t.Fatalf("download = %d %q, want 200 %q", drec.Code, drec.Body.String(), payload)
 		}
-		if drec.Body.String() != payload {
-			t.Fatalf("downloaded %q, want %q", drec.Body.String(), payload)
-		}
-
-		// Second GET after completion is 404.
-		if drec2 := download(link); drec2.Code != http.StatusNotFound {
-			t.Fatalf("second GET after completion status = %d, want 404", drec2.Code)
+		if drec2 := doReq(h, http.MethodGet, link, nil); drec2.Code != http.StatusNotFound {
+			t.Fatalf("second GET status = %d, want 404", drec2.Code)
 		}
 	})
 
 	t.Run("upload paths", func(t *testing.T) {
 		cases := []struct {
-			uploadPath string
-			link       string // exact link, or prefix when random
-			random     bool
-			filename   string // expected Content-Disposition filename, "" = not checked
+			uploadPath, link, filename string
+			random                     bool
 		}{
-			{"/secret/", "http://bin.test/secret/", true, ""},
-			{"/notes.txt", "http://bin.test/notes.txt", false, "notes.txt"},
-			{"/secret/report.pdf", "http://bin.test/secret/report.pdf", false, "report.pdf"},
-			{"/%61bc", "http://bin.test/abc", false, "abc"},
+			{"/secret/", "http://bin.test/secret/", "", true},
+			{"/notes.txt", "http://bin.test/notes.txt", "notes.txt", false},
+			{"/secret/report.pdf", "http://bin.test/secret/report.pdf", "report.pdf", false},
+			{"/%61bc", "http://bin.test/abc", "abc", false},
 		}
 		for _, tc := range cases {
 			body := "hello from " + tc.uploadPath
-			rec := upload(http.MethodPut, tc.uploadPath, body)
+			rec := doReq(h, http.MethodPut, tc.uploadPath, strings.NewReader(body))
 			if rec.Code != http.StatusOK {
-				t.Fatalf("PUT %s status = %d, want 200: %s", tc.uploadPath, rec.Code, rec.Body.String())
+				t.Fatalf("PUT %s status = %d: %s", tc.uploadPath, rec.Code, rec.Body.String())
 			}
 			link := strings.TrimSpace(rec.Body.String())
 			if tc.random && (!strings.HasPrefix(link, tc.link) || len(link) == len(tc.link)) || !tc.random && link != tc.link {
 				t.Fatalf("PUT %s link = %q, want %q (random %v)", tc.uploadPath, link, tc.link, tc.random)
 			}
 			if tc.random {
-				// A random pipe in a namespace is not reachable from the root.
 				id := strings.TrimPrefix(link, tc.link)
-				if rootRec := download("http://bin.test/" + id); rootRec.Code != http.StatusNotFound {
+				if rootRec := doReq(h, http.MethodGet, "/"+id, nil); rootRec.Code != http.StatusNotFound {
 					t.Fatalf("root GET /%s status = %d, want 404", id, rootRec.Code)
 				}
 			}
-			drec := download(link)
+			drec := doReq(h, http.MethodGet, link, nil)
 			if drec.Code != http.StatusOK || drec.Body.String() != body {
 				t.Fatalf("GET %s = %d %q, want 200 %q", link, drec.Code, drec.Body.String(), body)
 			}
@@ -243,57 +233,35 @@ func TestDirectUploadAndDownload(t *testing.T) {
 		pr, pw := io.Pipe()
 		defer pw.Close()
 		first := make(chan *httptest.ResponseRecorder, 1)
-		go func() {
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "http://bin.test/taken", pr))
-			first <- rec
-		}()
+		go func() { first <- doReq(h, http.MethodPut, "/taken", pr) }()
 		waitFor(t, func() bool { _, err := store.Lookup("", "taken"); return err == nil })
 
-		if rec := upload(http.MethodPut, "/taken", "second"); rec.Code != http.StatusConflict {
+		if rec := doReq(h, http.MethodPut, "/taken", strings.NewReader("second")); rec.Code != http.StatusConflict {
 			t.Fatalf("second upload to a live name: %d, want 409", rec.Code)
 		}
-		if rec := upload(http.MethodPost, "/taken?reserve", ""); rec.Code != http.StatusConflict {
+		if rec := doReq(h, http.MethodPost, "/taken?reserve", nil); rec.Code != http.StatusConflict {
 			t.Fatalf("reserving a live name: %d, want 409", rec.Code)
 		}
-		if _, err := io.WriteString(pw, "first"); err != nil {
-			t.Fatal(err)
-		}
-		pw.Close()
+		_, _ = io.WriteString(pw, "first")
+		_ = pw.Close()
 		<-first
-		if drec := download("http://bin.test/taken"); drec.Body.String() != "first" {
+		if drec := doReq(h, http.MethodGet, "/taken", nil); drec.Body.String() != "first" {
 			t.Fatalf("download of the first upload = %q", drec.Body.String())
 		}
-		if rec := upload(http.MethodPut, "/taken", "again"); rec.Code != http.StatusOK {
+		if rec := doReq(h, http.MethodPut, "/taken", strings.NewReader("again")); rec.Code != http.StatusOK {
 			t.Fatalf("upload after the name was freed: %d, want 200", rec.Code)
 		}
 	})
 }
 
-func waitFor(t *testing.T, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatal("condition not reached")
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-}
-
 func TestEarlyLinkHTTP1FullDuplex(t *testing.T) {
-	store := newTestStore(t, func(c *pipe.Config) {
-		c.MaxBuffer = pipe.MinBuffer
-	})
+	store := newTestStore(t, func(c *pipe.Config) { c.MaxBuffer = pipe.MinBuffer })
 	h, _ := newTestServer(t, Config{}, store)
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 
 	pr, pw := io.Pipe()
-	req, err := http.NewRequest(http.MethodPut, ts.URL+"/room/", pr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/room/", pr)
 	req.Header.Set("Expect", "100-continue")
 
 	type uploadRes struct {
@@ -301,12 +269,8 @@ func TestEarlyLinkHTTP1FullDuplex(t *testing.T) {
 		err  error
 	}
 	resCh := make(chan uploadRes, 1)
-	go func() {
-		resp, err := ts.Client().Do(req)
-		resCh <- uploadRes{resp, err}
-	}()
+	go func() { resp, err := ts.Client().Do(req); resCh <- uploadRes{resp, err} }()
 
-	// Response headers and the link line must arrive before the upload body ends.
 	var resp *http.Response
 	select {
 	case res := <-resCh:
@@ -323,7 +287,6 @@ func TestEarlyLinkHTTP1FullDuplex(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("upload status = %d, want 200", resp.StatusCode)
 	}
-
 	br := bufio.NewReader(resp.Body)
 	linkLine, err := br.ReadString('\n')
 	if err != nil {
@@ -336,14 +299,9 @@ func TestEarlyLinkHTTP1FullDuplex(t *testing.T) {
 		t.Fatalf("unexpected early link %q", link)
 	}
 
-	// Stream more data than MaxBuffer while downloading concurrently.
 	want := bytes.Repeat([]byte("0123456789abcdef"), (pipe.MinBuffer/16)+128)
 	writeErr := make(chan error, 1)
-	go func() {
-		_, err := pw.Write(want)
-		_ = pw.Close()
-		writeErr <- err
-	}()
+	go func() { _, err := pw.Write(want); _ = pw.Close(); writeErr <- err }()
 
 	dresp, err := ts.Client().Get(link)
 	if err != nil {
@@ -351,125 +309,78 @@ func TestEarlyLinkHTTP1FullDuplex(t *testing.T) {
 	}
 	defer dresp.Body.Close()
 
-	got, err := io.ReadAll(dresp.Body)
-	if err != nil {
-		t.Fatalf("read download body: %v", err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("downloaded %d bytes, want %d bytes", len(got), len(want))
+	if got, err := io.ReadAll(dresp.Body); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("downloaded %d bytes (err=%v), want %d", len(got), err, len(want))
 	}
 	if err := <-writeErr; err != nil {
 		t.Fatalf("upload write error: %v", err)
 	}
-	// Upload response body should reach clean EOF.
-	rest, err := io.ReadAll(br)
-	if err != nil {
-		t.Fatalf("upload response trailing read error: %v", err)
-	}
-	if len(rest) != 0 {
-		t.Fatalf("unexpected trailing response bytes: %q", rest)
+	if rest, err := io.ReadAll(br); err != nil || len(rest) != 0 {
+		t.Fatalf("upload trailing response = (%q, %v)", rest, err)
 	}
 }
 
 func TestReservedFlow(t *testing.T) {
-	store := newTestStore(t)
-	h, _ := newTestServer(t, Config{}, store)
+	h, _ := newTestServer(t, Config{}, newTestStore(t))
 
-	do := func(method, target, body string) *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(method, "http://bin.test"+target, strings.NewReader(body)))
-		return rec
-	}
-	reserve := func(target string) reserveResponse {
-		t.Helper()
-		rec := do(http.MethodPost, target, "")
-		if rec.Code != http.StatusOK {
-			t.Fatalf("reserve %s status = %d, want 200: %s", target, rec.Code, rec.Body.String())
-		}
-		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
-			t.Fatalf("reserve Cache-Control = %q, want no-store", cc)
-		}
-		var res reserveResponse
-		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
-			t.Fatalf("decode reserve JSON: %v", err)
-		}
-		return res
-	}
-
-	if rec := do(http.MethodPost, "/?reserve&size=notanumber", ""); rec.Code != http.StatusBadRequest {
+	if rec := doReq(h, http.MethodPost, "/?reserve&size=notanumber", nil); rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid size status = %d, want 400", rec.Code)
 	}
 
 	t.Run("random ID in a namespace", func(t *testing.T) {
-		res := reserve("/team/?reserve&name=notes.txt&size=11")
+		res := reservePipe(t, h, "/team/?reserve&name=notes.txt&size=11")
 		if res.ID == "" || len(res.Token) != 32 || res.URL != "http://bin.test/team/"+res.ID {
 			t.Fatalf("unexpected reserve response: %+v", res)
 		}
-		path := "/team/" + res.ID
-
-		if rec := do(http.MethodPut, path+"?token=wrong", "hello world"); rec.Code != http.StatusForbidden {
+		p := "/team/" + res.ID
+		if rec := doReq(h, http.MethodPut, p+"?token=wrong", strings.NewReader("hello world")); rec.Code != http.StatusForbidden {
 			t.Fatalf("wrong token status = %d, want 403", rec.Code)
 		}
-		if rec := do(http.MethodPut, "/team/?token="+res.Token, "x"); rec.Code != http.StatusBadRequest {
-			t.Fatalf("token upload without a name status = %d, want 400", rec.Code)
+		if rec := doReq(h, http.MethodPut, "/team/?token="+res.Token, strings.NewReader("x")); rec.Code != http.StatusBadRequest {
+			t.Fatalf("token upload without name status = %d, want 400", rec.Code)
 		}
-		if rec := do(http.MethodPut, "/team/zzzz?token="+res.Token, "x"); rec.Code != http.StatusNotFound {
+		if rec := doReq(h, http.MethodPut, "/team/zzzz?token="+res.Token, strings.NewReader("x")); rec.Code != http.StatusNotFound {
 			t.Fatalf("unknown id status = %d, want 404", rec.Code)
 		}
-		// Without the token, the reserved path is taken.
-		if rec := do(http.MethodPut, path, "x"); rec.Code != http.StatusConflict {
-			t.Fatalf("tokenless upload to a reserved path status = %d, want 409", rec.Code)
+		if rec := doReq(h, http.MethodPut, p, strings.NewReader("x")); rec.Code != http.StatusConflict {
+			t.Fatalf("tokenless upload to reserved path status = %d, want 409", rec.Code)
 		}
-
-		up := do(http.MethodPut, path+"?token="+res.Token, "hello world")
-		if up.Code != http.StatusOK || strings.TrimSpace(up.Body.String()) != res.URL {
+		if up := doReq(h, http.MethodPut, p+"?token="+res.Token, strings.NewReader("hello world")); up.Code != http.StatusOK || strings.TrimSpace(up.Body.String()) != res.URL {
 			t.Fatalf("reserved upload = %d %q, want 200 %q", up.Code, up.Body.String(), res.URL)
 		}
-		if rec := do(http.MethodPut, path+"?token="+res.Token, "again"); rec.Code != http.StatusConflict {
+		if rec := doReq(h, http.MethodPut, p+"?token="+res.Token, strings.NewReader("again")); rec.Code != http.StatusConflict {
 			t.Fatalf("duplicate reserved upload status = %d, want 409", rec.Code)
 		}
-
-		d := do(http.MethodGet, path, "")
-		if d.Code != http.StatusOK || d.Body.String() != "hello world" {
-			t.Fatalf("download = %d %q", d.Code, d.Body.String())
-		}
-		if cd := d.Header().Get("Content-Disposition"); cd != `inline; filename="notes.txt"` {
-			t.Fatalf("Content-Disposition = %q, want inline; filename=\"notes.txt\"", cd)
+		d := doReq(h, http.MethodGet, p, nil)
+		if d.Code != http.StatusOK || d.Body.String() != "hello world" || d.Header().Get("Content-Disposition") != `inline; filename="notes.txt"` {
+			t.Fatalf("download = %d %q cd=%q", d.Code, d.Body.String(), d.Header().Get("Content-Disposition"))
 		}
 	})
 
 	t.Run("chosen name", func(t *testing.T) {
-		res := reserve("/photo.png?reserve&name=ignored.txt&size=5")
+		res := reservePipe(t, h, "/photo.png?reserve&name=ignored.txt&size=5")
 		if res.ID != "photo.png" || res.URL != "http://bin.test/photo.png" {
 			t.Fatalf("unexpected reserve response: %+v", res)
 		}
-		if rec := do(http.MethodPost, "/photo.png?reserve&size=5", ""); rec.Code != http.StatusConflict {
-			t.Fatalf("second reservation of the name status = %d, want 409", rec.Code)
+		if rec := doReq(h, http.MethodPost, "/photo.png?reserve&size=5", nil); rec.Code != http.StatusConflict {
+			t.Fatalf("second reservation status = %d, want 409", rec.Code)
 		}
-		if up := do(http.MethodPut, "/photo.png?token="+res.Token, "hello"); up.Code != http.StatusOK {
+		if up := doReq(h, http.MethodPut, "/photo.png?token="+res.Token, strings.NewReader("hello")); up.Code != http.StatusOK {
 			t.Fatalf("reserved upload status = %d: %s", up.Code, up.Body.String())
 		}
-		d := do(http.MethodGet, "/photo.png", "")
+		d := doReq(h, http.MethodGet, "/photo.png", nil)
 		if d.Body.String() != "hello" || !strings.Contains(d.Header().Get("Content-Disposition"), `filename="photo.png"`) {
-			t.Fatalf("download = %q, Content-Disposition %q", d.Body.String(), d.Header().Get("Content-Disposition"))
+			t.Fatalf("download = %q cd=%q", d.Body.String(), d.Header().Get("Content-Disposition"))
 		}
 	})
 }
 
 func TestConflictDuringTransferAndNotFoundAfter(t *testing.T) {
-	store := newTestStore(t)
-	h, _ := newTestServer(t, Config{}, store)
+	h, _ := newTestServer(t, Config{}, newTestStore(t))
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 
-	// Create a reserved pipe so we control upload pacing.
-	resRec := httptest.NewRecorder()
-	h.ServeHTTP(resRec, httptest.NewRequest(http.MethodPost, ts.URL+"/?reserve&name=stream.txt", nil))
-	var res reserveResponse
-	if err := json.Unmarshal(resRec.Body.Bytes(), &res); err != nil {
-		t.Fatal(err)
-	}
-
+	res := reservePipe(t, h, ts.URL+"/?reserve&name=stream.txt")
 	pr, pw := io.Pipe()
 	upDone := make(chan error, 1)
 	go func() {
@@ -484,117 +395,65 @@ func TestConflictDuringTransferAndNotFoundAfter(t *testing.T) {
 		upDone <- nil
 	}()
 
-	// Write enough bytes to satisfy SniffLen so downloader gets headers while upload stays open.
 	firstChunk := bytes.Repeat([]byte("A"), pipe.SniffLen)
 	if _, err := pw.Write(firstChunk); err != nil {
 		t.Fatal(err)
 	}
 
-	// First downloader claims and reads headers.
 	dresp1, err := ts.Client().Get(ts.URL + "/" + res.ID)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || dresp1.StatusCode != http.StatusOK {
+		t.Fatalf("first GET = (%v, %v)", dresp1, err)
 	}
 	defer dresp1.Body.Close()
-	if dresp1.StatusCode != http.StatusOK {
-		t.Fatalf("first GET status = %d, want 200", dresp1.StatusCode)
+
+	if r2, err := ts.Client().Get(ts.URL + "/" + res.ID); err != nil || r2.StatusCode != http.StatusConflict {
+		t.Fatalf("second GET during transfer = (%v, %v), want 409", r2, err)
+	} else {
+		r2.Body.Close()
+	}
+	if hr, err := ts.Client().Head(ts.URL + "/" + res.ID); err != nil || hr.StatusCode != http.StatusConflict {
+		t.Fatalf("HEAD during transfer = (%v, %v), want 409", hr, err)
+	} else {
+		hr.Body.Close()
 	}
 
-	// Second GET and HEAD while transfer is in progress must return 409.
-	dresp2, err := ts.Client().Get(ts.URL + "/" + res.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dresp2.Body.Close()
-	if dresp2.StatusCode != http.StatusConflict {
-		t.Fatalf("second GET during transfer status = %d, want 409", dresp2.StatusCode)
-	}
-
-	hresp, err := ts.Client().Head(ts.URL + "/" + res.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hresp.Body.Close()
-	if hresp.StatusCode != http.StatusConflict {
-		t.Fatalf("HEAD during transfer status = %d, want 409", hresp.StatusCode)
-	}
-
-	// Finish transfer.
-	if _, err := pw.Write([]byte("tail")); err != nil {
-		t.Fatal(err)
-	}
+	_, _ = pw.Write([]byte("tail"))
 	_ = pw.Close()
 
-	got, err := io.ReadAll(dresp1.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(got, append(firstChunk, []byte("tail")...)) {
-		t.Fatalf("downloaded %d bytes, mismatch", len(got))
+	if got, err := io.ReadAll(dresp1.Body); err != nil || !bytes.Equal(got, append(firstChunk, []byte("tail")...)) {
+		t.Fatalf("downloaded %d bytes (err=%v)", len(got), err)
 	}
 	if err := <-upDone; err != nil {
 		t.Fatalf("upload failed: %v", err)
 	}
-
-	// After completion, GET returns 404.
-	dresp3, err := ts.Client().Get(ts.URL + "/" + res.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dresp3.Body.Close()
-	if dresp3.StatusCode != http.StatusNotFound {
-		t.Fatalf("GET after completion status = %d, want 404", dresp3.StatusCode)
+	if r3, err := ts.Client().Get(ts.URL + "/" + res.ID); err != nil || r3.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET after completion = (%v, %v), want 404", r3, err)
+	} else {
+		r3.Body.Close()
 	}
 }
 
 func TestHeadDoesNotConsume(t *testing.T) {
-	store := newTestStore(t)
-	h, _ := newTestServer(t, Config{}, store)
+	h, _ := newTestServer(t, Config{}, newTestStore(t))
 
-	// Reserve with filename and upload.
-	resRec := httptest.NewRecorder()
-	h.ServeHTTP(resRec, httptest.NewRequest(http.MethodPost, "http://bin.test/?reserve&name=pic.png&size=8", nil))
-	var res reserveResponse
-	_ = json.Unmarshal(resRec.Body.Bytes(), &res)
-
-	upRec := httptest.NewRecorder()
-	h.ServeHTTP(upRec, httptest.NewRequest(http.MethodPut, "http://bin.test/"+res.ID+"?token="+res.Token, strings.NewReader("12345678")))
-	if upRec.Code != http.StatusOK {
-		t.Fatalf("upload status = %d", upRec.Code)
+	res := reservePipe(t, h, "/?reserve&name=pic.png&size=8")
+	if up := doReq(h, http.MethodPut, "/"+res.ID+"?token="+res.Token, strings.NewReader("12345678")); up.Code != http.StatusOK {
+		t.Fatalf("upload status = %d", up.Code)
 	}
-
 	for i := range 2 {
-		hRec := httptest.NewRecorder()
-		h.ServeHTTP(hRec, httptest.NewRequest(http.MethodHead, res.URL, nil))
-		if hRec.Code != http.StatusOK {
-			t.Fatalf("HEAD #%d status = %d, want 200", i+1, hRec.Code)
-		}
-		if hRec.Body.Len() != 0 {
-			t.Fatalf("HEAD #%d returned body %q", i+1, hRec.Body.String())
-		}
-		if ct := hRec.Header().Get("Content-Type"); ct != "image/png" {
-			t.Fatalf("HEAD Content-Type = %q, want image/png", ct)
-		}
-		if cl := hRec.Header().Get("Content-Length"); cl != "8" {
-			t.Fatalf("HEAD Content-Length = %q, want 8", cl)
+		hr := doReq(h, http.MethodHead, res.URL, nil)
+		if hr.Code != http.StatusOK || hr.Body.Len() != 0 || hr.Header().Get("Content-Type") != "image/png" || hr.Header().Get("Content-Length") != "8" {
+			t.Fatalf("HEAD #%d: code=%d len=%d ct=%q cl=%q", i+1, hr.Code, hr.Body.Len(), hr.Header().Get("Content-Type"), hr.Header().Get("Content-Length"))
 		}
 	}
-
-	// Actual GET still succeeds.
-	gRec := httptest.NewRecorder()
-	h.ServeHTTP(gRec, httptest.NewRequest(http.MethodGet, res.URL, nil))
-	if gRec.Code != http.StatusOK || gRec.Body.String() != "12345678" {
-		t.Fatalf("GET after HEAD: code=%d body=%q", gRec.Code, gRec.Body.String())
+	if gr := doReq(h, http.MethodGet, res.URL, nil); gr.Code != http.StatusOK || gr.Body.String() != "12345678" {
+		t.Fatalf("GET after HEAD: code=%d body=%q", gr.Code, gr.Body.String())
 	}
 }
 
 func TestBotUserAgentsBlockedWithoutClaiming(t *testing.T) {
-	store := newTestStore(t)
-	h, _ := newTestServer(t, Config{}, store)
-
-	up := httptest.NewRecorder()
-	h.ServeHTTP(up, httptest.NewRequest(http.MethodPut, "http://bin.test/", strings.NewReader("secret note")))
-	link := strings.TrimSpace(up.Body.String())
+	h, _ := newTestServer(t, Config{}, newTestStore(t))
+	link := strings.TrimSpace(doReq(h, http.MethodPut, "/", strings.NewReader("secret note")).Body.String())
 
 	bots := []string{
 		"Slackbot-LinkExpanding 1.0",
@@ -619,7 +478,6 @@ func TestBotUserAgentsBlockedWithoutClaiming(t *testing.T) {
 		}
 	}
 
-	// Normal client still downloads the unconsumed pipe.
 	req := httptest.NewRequest(http.MethodGet, link, nil)
 	req.Header.Set("User-Agent", "curl/8.5.0")
 	rec := httptest.NewRecorder()
@@ -631,71 +489,36 @@ func TestBotUserAgentsBlockedWithoutClaiming(t *testing.T) {
 
 func TestLimitsMaxActiveAndMaxSize(t *testing.T) {
 	t.Run("503 at MaxActive", func(t *testing.T) {
-		store := newTestStore(t, func(c *pipe.Config) { c.MaxActive = 1 })
-		h, _ := newTestServer(t, Config{}, store)
-
-		up1 := httptest.NewRecorder()
-		h.ServeHTTP(up1, httptest.NewRequest(http.MethodPut, "http://bin.test/", strings.NewReader("one")))
-		if up1.Code != http.StatusOK {
-			t.Fatalf("first upload status = %d, want 200", up1.Code)
+		h, _ := newTestServer(t, Config{}, newTestStore(t, func(c *pipe.Config) { c.MaxActive = 1 }))
+		if rec := doReq(h, http.MethodPut, "/", strings.NewReader("one")); rec.Code != http.StatusOK {
+			t.Fatalf("first upload status = %d, want 200", rec.Code)
 		}
-
-		up2 := httptest.NewRecorder()
-		h.ServeHTTP(up2, httptest.NewRequest(http.MethodPut, "http://bin.test/", strings.NewReader("two")))
-		if up2.Code != http.StatusServiceUnavailable {
-			t.Fatalf("second upload status = %d, want 503", up2.Code)
+		if rec := doReq(h, http.MethodPut, "/", strings.NewReader("two")); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("second upload status = %d, want 503", rec.Code)
 		}
-
-		res := httptest.NewRecorder()
-		h.ServeHTTP(res, httptest.NewRequest(http.MethodPost, "http://bin.test/?reserve", nil))
-		if res.Code != http.StatusServiceUnavailable {
-			t.Fatalf("reserve at MaxActive status = %d, want 503", res.Code)
+		if rec := doReq(h, http.MethodPost, "/?reserve", nil); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("reserve at MaxActive status = %d, want 503", rec.Code)
 		}
 	})
 
 	t.Run("413 at MaxSize", func(t *testing.T) {
-		store := newTestStore(t, func(c *pipe.Config) { c.MaxSize = 10 })
-		h, _ := newTestServer(t, Config{}, store)
-
-		up := httptest.NewRecorder()
-		h.ServeHTTP(up, httptest.NewRequest(http.MethodPut, "http://bin.test/", strings.NewReader("12345678901")))
-		if up.Code != http.StatusRequestEntityTooLarge {
-			t.Fatalf("oversized direct upload status = %d, want 413", up.Code)
+		h, _ := newTestServer(t, Config{}, newTestStore(t, func(c *pipe.Config) { c.MaxSize = 10 }))
+		if rec := doReq(h, http.MethodPut, "/", strings.NewReader("12345678901")); rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized direct upload status = %d, want 413", rec.Code)
 		}
-
-		resBad := httptest.NewRecorder()
-		h.ServeHTTP(resBad, httptest.NewRequest(http.MethodPost, "http://bin.test/?reserve&size=11", nil))
-		if resBad.Code != http.StatusRequestEntityTooLarge {
-			t.Fatalf("oversized reserve status = %d, want 413", resBad.Code)
+		if rec := doReq(h, http.MethodPost, "/?reserve&size=11", nil); rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized reserve status = %d, want 413", rec.Code)
 		}
-
-		// Reserve with unknown size, then upload > MaxSize → 413.
-		resOK := httptest.NewRecorder()
-		h.ServeHTTP(resOK, httptest.NewRequest(http.MethodPost, "http://bin.test/?reserve", nil))
-		var r reserveResponse
-		_ = json.Unmarshal(resOK.Body.Bytes(), &r)
-
-		upRes := httptest.NewRecorder()
-		h.ServeHTTP(upRes, httptest.NewRequest(http.MethodPut, "http://bin.test/"+r.ID+"?token="+r.Token, strings.NewReader("12345678901")))
-		if upRes.Code != http.StatusRequestEntityTooLarge {
-			t.Fatalf("oversized reserved upload status = %d, want 413", upRes.Code)
+		r := reservePipe(t, h, "/?reserve")
+		if rec := doReq(h, http.MethodPut, "/"+r.ID+"?token="+r.Token, strings.NewReader("12345678901")); rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized reserved upload status = %d, want 413", rec.Code)
 		}
 	})
 }
 
 func TestUploadPasswords(t *testing.T) {
-	store := newTestStore(t)
-	h, _ := newTestServer(t, Config{
-		UploadPasswords: []string{"alpha", "beta"},
-	}, store)
+	h, _ := newTestServer(t, Config{UploadPasswords: []string{"alpha", "beta"}}, newTestStore(t))
 
-	do := func(method, target string) *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(method, "http://bin.test"+target, strings.NewReader("x")))
-		return rec
-	}
-
-	// Uploads need a listed password as the first segment with more after it.
 	for _, tc := range []struct{ method, target string }{
 		{http.MethodPut, "/"},
 		{http.MethodPost, "/"},
@@ -709,146 +532,79 @@ func TestUploadPasswords(t *testing.T) {
 		{http.MethodPut, "/ALPHA/"},
 		{http.MethodPut, "/wrong/abcd?token=x"},
 	} {
-		if rec := do(tc.method, tc.target); rec.Code != http.StatusForbidden {
+		if rec := doReq(h, tc.method, tc.target, strings.NewReader("x")); rec.Code != http.StatusForbidden {
 			t.Errorf("%s %s status = %d, want 403", tc.method, tc.target, rec.Code)
 		}
 	}
 
-	// The root page keeps the form and requires the password.
 	req := httptest.NewRequest(http.MethodGet, "http://bin.test/", nil)
 	req.Header.Set("Accept", "text/html")
 	page := httptest.NewRecorder()
 	h.ServeHTTP(page, req)
 	if body := page.Body.String(); !strings.Contains(body, "<form") || !strings.Contains(body, `id="pw" type="password" autocomplete="off" required`) {
-		t.Errorf("root page should show the form with a required password field:\n%s", body)
+		t.Errorf("root page should show the form with a required password field")
 	}
-	if text := do(http.MethodGet, "/").Body.String(); !strings.Contains(text, "curl -T- http://bin.test/<password>/<name> < file") {
+	if text := doReq(h, http.MethodGet, "/", nil).Body.String(); !strings.Contains(text, "curl -T- http://bin.test/<password>/<name> < file") {
 		t.Errorf("plain-text usage should show password uploads: %q", text)
 	}
 
-	// Random and named uploads under a listed password work; downloads need no password list.
-	up := do(http.MethodPut, "/beta/")
+	up := doReq(h, http.MethodPut, "/beta/", strings.NewReader("x"))
 	if up.Code != http.StatusOK {
 		t.Fatalf("allowed upload status = %d, want 200", up.Code)
 	}
-	if drec := do(http.MethodGet, strings.TrimPrefix(strings.TrimSpace(up.Body.String()), "http://bin.test")); drec.Code != http.StatusOK || drec.Body.String() != "x" {
+	if drec := doReq(h, http.MethodGet, strings.TrimSpace(up.Body.String()), nil); drec.Code != http.StatusOK || drec.Body.String() != "x" {
 		t.Fatalf("download status=%d body=%q", drec.Code, drec.Body.String())
 	}
-	if rec := do(http.MethodPut, "/alpha/file.txt"); rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "http://bin.test/alpha/file.txt" {
-		t.Fatalf("named upload under a password = %d %q", rec.Code, rec.Body.String())
+	if rec := doReq(h, http.MethodPut, "/alpha/file.txt", strings.NewReader("x")); rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "http://bin.test/alpha/file.txt" {
+		t.Fatalf("named upload under password = %d %q", rec.Code, rec.Body.String())
 	}
-	if rec := do(http.MethodPost, "/alpha/?reserve"); rec.Code != http.StatusOK {
-		t.Fatalf("reserve under a password = %d", rec.Code)
+	if rec := doReq(h, http.MethodPost, "/alpha/?reserve", nil); rec.Code != http.StatusOK {
+		t.Fatalf("reserve under password = %d", rec.Code)
 	}
 }
 
 func TestDownloadContentTypeDispositionAndSecurityHeaders(t *testing.T) {
-	store := newTestStore(t)
-	h, _ := newTestServer(t, Config{}, store)
-
-	pngMagic := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0}
-	binMagic := []byte{0x00, 0x01, 0x02, 0x03, 0xff, 0xfe, 0xfd}
+	h, _ := newTestServer(t, Config{}, newTestStore(t))
 
 	cases := []struct {
-		name     string
-		fileName string
-		payload  []byte
-		wantCT   string
-		wantCD   string
+		name, fileName, wantCT, wantCD string
+		payload                        []byte
 	}{
-		{
-			name:     "html served as text/plain inline",
-			fileName: "index.html",
-			payload:  []byte("<html><script>alert(1)</script></html>"),
-			wantCT:   "text/plain; charset=utf-8",
-			wantCD:   `inline; filename="index.html"`,
-		},
-		{
-			name:     "json served as text/plain inline",
-			fileName: "data.json",
-			payload:  []byte(`{"ok":true}`),
-			wantCT:   "text/plain; charset=utf-8",
-			wantCD:   `inline; filename="data.json"`,
-		},
-		{
-			name:     "png served as image/png inline",
-			fileName: "photo.png",
-			payload:  pngMagic,
-			wantCT:   "image/png",
-			wantCD:   `inline; filename="photo.png"`,
-		},
-		{
-			name:     "svg served as image/svg+xml inline",
-			fileName: "icon.svg",
-			payload:  []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`),
-			wantCT:   "image/svg+xml",
-			wantCD:   `inline; filename="icon.svg"`,
-		},
-		{
-			name:     "binary served as attachment",
-			fileName: "blob.bin",
-			payload:  binMagic,
-			wantCT:   "application/octet-stream",
-			wantCD:   `attachment; filename="blob.bin"`,
-		},
-		{
-			name:     "non-ASCII filename gets ASCII fallback and RFC 5987 filename*",
-			fileName: "café 日本.txt",
-			payload:  []byte("bonjour"),
-			wantCT:   "text/plain; charset=utf-8",
-			wantCD:   `inline; filename="caf_ __.txt"; filename*=UTF-8''caf%C3%A9%20%E6%97%A5%E6%9C%AC.txt`,
-		},
+		{"html", "index.html", "text/plain; charset=utf-8", `inline; filename="index.html"`, []byte("<html><script>alert(1)</script></html>")},
+		{"json", "data.json", "text/plain; charset=utf-8", `inline; filename="data.json"`, []byte(`{"ok":true}`)},
+		{"png", "photo.png", "image/png", `inline; filename="photo.png"`, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0}},
+		{"svg", "icon.svg", "image/svg+xml", `inline; filename="icon.svg"`, []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)},
+		{"binary", "blob.bin", "application/octet-stream", `attachment; filename="blob.bin"`, []byte{0x00, 0x01, 0x02, 0x03, 0xff, 0xfe, 0xfd}},
+		{"non-ASCII", "café 日本.txt", "text/plain; charset=utf-8", `inline; filename="caf_ __.txt"; filename*=UTF-8''caf%C3%A9%20%E6%97%A5%E6%9C%AC.txt`, []byte("bonjour")},
 	}
-
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			resRec := httptest.NewRecorder()
-			req := httptest.NewRequest(http.MethodPost, "http://bin.test/?reserve&name="+url.QueryEscape(tc.fileName), nil)
-			h.ServeHTTP(resRec, req)
-			if resRec.Code != http.StatusOK {
-				t.Fatalf("reserve status = %d: %s", resRec.Code, resRec.Body.String())
+			res := reservePipe(t, h, "/?reserve&name="+url.QueryEscape(tc.fileName))
+			if up := doReq(h, http.MethodPut, "/"+res.ID+"?token="+res.Token, bytes.NewReader(tc.payload)); up.Code != http.StatusOK {
+				t.Fatalf("upload status = %d: %s", up.Code, up.Body.String())
 			}
-			var res reserveResponse
-			_ = json.Unmarshal(resRec.Body.Bytes(), &res)
-
-			upRec := httptest.NewRecorder()
-			h.ServeHTTP(upRec, httptest.NewRequest(http.MethodPut, "http://bin.test/"+res.ID+"?token="+res.Token, bytes.NewReader(tc.payload)))
-			if upRec.Code != http.StatusOK {
-				t.Fatalf("upload status = %d: %s", upRec.Code, upRec.Body.String())
+			d := doReq(h, http.MethodGet, res.URL, nil)
+			if d.Code != http.StatusOK {
+				t.Fatalf("download status = %d", d.Code)
 			}
-
-			dRec := httptest.NewRecorder()
-			h.ServeHTTP(dRec, httptest.NewRequest(http.MethodGet, res.URL, nil))
-			if dRec.Code != http.StatusOK {
-				t.Fatalf("download status = %d", dRec.Code)
-			}
-			if got := dRec.Header().Get("Content-Type"); got != tc.wantCT {
-				t.Errorf("Content-Type = %q, want %q", got, tc.wantCT)
-			}
-			if got := dRec.Header().Get("Content-Disposition"); got != tc.wantCD {
-				t.Errorf("Content-Disposition = %q, want %q", got, tc.wantCD)
-			}
-			if got := dRec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
-				t.Errorf("X-Content-Type-Options = %q", got)
-			}
-			if got := dRec.Header().Get("Content-Security-Policy"); got != downloadCSP {
-				t.Errorf("CSP = %q, want %q", got, downloadCSP)
-			}
-			if got := dRec.Header().Get("Cache-Control"); got != "no-store" {
-				t.Errorf("Cache-Control = %q", got)
-			}
-			if got := dRec.Header().Get("Referrer-Policy"); got != "no-referrer" {
-				t.Errorf("Referrer-Policy = %q", got)
+			for hdr, want := range map[string]string{
+				"Content-Type":            tc.wantCT,
+				"Content-Disposition":     tc.wantCD,
+				"X-Content-Type-Options":  "nosniff",
+				"Content-Security-Policy": downloadCSP,
+				"Cache-Control":           "no-store",
+				"Referrer-Policy":         "no-referrer",
+			} {
+				if got := d.Header().Get(hdr); got != want {
+					t.Errorf("%s = %q, want %q", hdr, got, want)
+				}
 			}
 		})
 	}
 }
 
 func TestSanitizeFilename(t *testing.T) {
-	cases := []struct {
-		in   string
-		want string
-	}{
+	cases := []struct{ in, want string }{
 		{"", ""},
 		{"   ", ""},
 		{".", ""},
@@ -863,11 +619,8 @@ func TestSanitizeFilename(t *testing.T) {
 	}
 	for _, tc := range cases {
 		got := sanitizeFilename(tc.in)
-		if got != tc.want {
+		if got != tc.want || len(got) > maxFilenameBytes {
 			t.Errorf("sanitizeFilename(%q) = %q (len %d), want %q", tc.in, got, len(got), tc.want)
-		}
-		if len(got) > maxFilenameBytes {
-			t.Errorf("sanitizeFilename(%q) len = %d > %d", tc.in, len(got), maxFilenameBytes)
 		}
 	}
 }
@@ -876,70 +629,46 @@ func TestLinkBaseAndClientIP(t *testing.T) {
 	trusted := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
 
 	t.Run("BaseURL wins and trims trailing slash", func(t *testing.T) {
-		store := newTestStore(t)
-		h, _ := newTestServer(t, Config{BaseURL: "https://bin.example.com///"}, store)
-
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "http://internal.local/", strings.NewReader("hi")))
-		link := strings.TrimSpace(rec.Body.String())
+		h, _ := newTestServer(t, Config{BaseURL: "https://bin.example.com///"}, newTestStore(t))
+		link := strings.TrimSpace(doReq(h, http.MethodPut, "http://internal.local/", strings.NewReader("hi")).Body.String())
 		if !strings.HasPrefix(link, "https://bin.example.com/") || strings.Contains(link, "//internal") {
 			t.Fatalf("unexpected link %q", link)
 		}
 	})
 
 	t.Run("X-Forwarded-Proto honored only from trusted proxy", func(t *testing.T) {
-		store := newTestStore(t)
-		h, _ := newTestServer(t, Config{TrustedProxies: trusted}, store)
-
-		// Untrusted peer spoofing X-Forwarded-Proto: https → still http.
-		req1 := httptest.NewRequest(http.MethodPut, "http://bin.test/", strings.NewReader("hi"))
-		req1.RemoteAddr = "203.0.113.5:5555"
-		req1.Header.Set("X-Forwarded-Proto", "https")
-		rec1 := httptest.NewRecorder()
-		h.ServeHTTP(rec1, req1)
-		if !strings.HasPrefix(strings.TrimSpace(rec1.Body.String()), "http://bin.test/") {
-			t.Fatalf("untrusted XFP produced %q", rec1.Body.String())
-		}
-
-		// Trusted proxy with X-Forwarded-Proto: https → https.
-		req2 := httptest.NewRequest(http.MethodPut, "http://bin.test/", strings.NewReader("hi"))
-		req2.RemoteAddr = "10.1.2.3:5555"
-		req2.Header.Set("X-Forwarded-Proto", "https")
-		rec2 := httptest.NewRecorder()
-		h.ServeHTTP(rec2, req2)
-		if !strings.HasPrefix(strings.TrimSpace(rec2.Body.String()), "https://bin.test/") {
-			t.Fatalf("trusted XFP produced %q", rec2.Body.String())
-		}
-
-		// Direct TLS uses https even if X-Forwarded-Proto is http.
-		req3 := httptest.NewRequest(http.MethodPut, "https://bin.test/", strings.NewReader("hi"))
-		req3.RemoteAddr = "10.1.2.3:5555"
-		req3.TLS = &tls.ConnectionState{}
-		req3.Header.Set("X-Forwarded-Proto", "http")
-		rec3 := httptest.NewRecorder()
-		h.ServeHTTP(rec3, req3)
-		if !strings.HasPrefix(strings.TrimSpace(rec3.Body.String()), "https://bin.test/") {
-			t.Fatalf("TLS request produced %q", rec3.Body.String())
+		h, _ := newTestServer(t, Config{TrustedProxies: trusted}, newTestStore(t))
+		for _, tc := range []struct {
+			remote, xfp, wantPrefix string
+			tls                     bool
+		}{
+			{"203.0.113.5:5555", "https", "http://bin.test/", false},
+			{"10.1.2.3:5555", "https", "https://bin.test/", false},
+			{"10.1.2.3:5555", "http", "https://bin.test/", true},
+		} {
+			req := httptest.NewRequest(http.MethodPut, "http://bin.test/", strings.NewReader("hi"))
+			req.RemoteAddr = tc.remote
+			req.Header.Set("X-Forwarded-Proto", tc.xfp)
+			if tc.tls {
+				req.TLS = &tls.ConnectionState{}
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if !strings.HasPrefix(strings.TrimSpace(rec.Body.String()), tc.wantPrefix) {
+				t.Errorf("remote=%s xfp=%s tls=%v produced %q, want %s*", tc.remote, tc.xfp, tc.tls, rec.Body.String(), tc.wantPrefix)
+			}
 		}
 	})
 
 	t.Run("Client IP from X-Forwarded-For", func(t *testing.T) {
-		store := newTestStore(t)
-		h, logBuf := newTestServer(t, Config{TrustedProxies: trusted}, store)
-
-		cases := []struct {
-			name       string
-			remoteAddr string
-			xff        string
-			wantIP     string
-		}{
+		h, logBuf := newTestServer(t, Config{TrustedProxies: trusted}, newTestStore(t))
+		for _, tc := range []struct{ name, remoteAddr, xff, wantIP string }{
 			{"untrusted ignores XFF", "203.0.113.9:1234", "1.1.1.1", "203.0.113.9"},
 			{"trusted picks right-most untrusted", "10.0.0.1:1234", "9.9.9.9, 198.51.100.7, 10.0.0.2", "198.51.100.7"},
 			{"trusted all-trusted picks left-most", "10.0.0.1:1234", "10.0.0.3, 10.0.0.2", "10.0.0.3"},
 			{"trusted ipv4-mapped ipv6 peer", "[::ffff:10.0.0.1]:1234", "198.51.100.42", "198.51.100.42"},
 			{"trusted without XFF uses peer", "10.0.0.5:1234", "", "10.0.0.5"},
-		}
-		for _, tc := range cases {
+		} {
 			logBuf.Reset()
 			req := httptest.NewRequest(http.MethodGet, "http://bin.test/", nil)
 			req.RemoteAddr = tc.remoteAddr
@@ -947,41 +676,29 @@ func TestLinkBaseAndClientIP(t *testing.T) {
 				req.Header.Set("X-Forwarded-For", tc.xff)
 			}
 			h.ServeHTTP(httptest.NewRecorder(), req)
-			line := logBuf.String()
-			if !strings.Contains(line, "ip="+tc.wantIP) {
-				t.Errorf("%s: log line %q does not contain ip=%s", tc.name, line, tc.wantIP)
+			if line := logBuf.String(); !strings.Contains(line, "ip="+tc.wantIP) {
+				t.Errorf("%s: log line %q missing ip=%s", tc.name, line, tc.wantIP)
 			}
 		}
 	})
 }
 
 func TestLoggingOmitsSecrets(t *testing.T) {
-	store := newTestStore(t)
-	h, logBuf := newTestServer(t, Config{}, store)
+	h, logBuf := newTestServer(t, Config{}, newTestStore(t))
 
 	secretPW := "S3cr3tNamespacePassword"
 	secretName := "super-confidential-payroll.txt"
 	secretFile := "picked-file-name.pdf"
 	secretBody := "TOP_SECRET_PAYLOAD_CONTENT_999"
 
-	do := func(method, target, body string) *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(method, "http://bin.test"+target, strings.NewReader(body)))
-		return rec
-	}
-
-	// Random ID under a password: reserve, upload, head, download.
-	var res reserveResponse
-	_ = json.Unmarshal(do(http.MethodPost, "/"+secretPW+"/?reserve&name="+secretFile, "").Body.Bytes(), &res)
-	do(http.MethodPut, "/"+secretPW+"/"+res.ID+"?token="+res.Token, secretBody)
-	do(http.MethodHead, "/"+secretPW+"/"+res.ID, "")
-	do(http.MethodGet, "/"+secretPW+"/"+res.ID, "")
-	// Chosen name under a password: upload and download.
-	do(http.MethodPut, "/"+secretPW+"/"+secretName, secretBody)
-	do(http.MethodGet, "/"+secretPW+"/"+secretName, "")
-	// Misses.
-	do(http.MethodGet, "/"+secretPW+"/", "")
-	do(http.MethodGet, "/"+secretName, "")
+	res := reservePipe(t, h, "/"+secretPW+"/?reserve&name="+secretFile)
+	doReq(h, http.MethodPut, "/"+secretPW+"/"+res.ID+"?token="+res.Token, strings.NewReader(secretBody))
+	doReq(h, http.MethodHead, "/"+secretPW+"/"+res.ID, nil)
+	doReq(h, http.MethodGet, "/"+secretPW+"/"+res.ID, nil)
+	doReq(h, http.MethodPut, "/"+secretPW+"/"+secretName, strings.NewReader(secretBody))
+	doReq(h, http.MethodGet, "/"+secretPW+"/"+secretName, nil)
+	doReq(h, http.MethodGet, "/"+secretPW+"/", nil)
+	doReq(h, http.MethodGet, "/"+secretName, nil)
 
 	logs := logBuf.String()
 	for _, forbidden := range []string{secretPW, res.Token, secretName, secretFile, secretBody} {
@@ -992,7 +709,6 @@ func TestLoggingOmitsSecrets(t *testing.T) {
 	if !strings.Contains(logs, "id="+res.ID) {
 		t.Errorf("logs should carry the random ID %q:\n%s", res.ID, logs)
 	}
-
 	lines := strings.Split(strings.TrimSpace(logs), "\n")
 	if len(lines) != 8 {
 		t.Fatalf("expected 8 log lines, got %d:\n%s", len(lines), logs)
@@ -1015,12 +731,7 @@ func TestClientDisconnectDuringDownloadKillsPipe(t *testing.T) {
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 
-	// Reserve a pipe and start a slow upload that stays open after sending SniffLen.
-	resRec := httptest.NewRecorder()
-	h.ServeHTTP(resRec, httptest.NewRequest(http.MethodPost, ts.URL+"/?reserve&name=slow.bin", nil))
-	var res reserveResponse
-	_ = json.Unmarshal(resRec.Body.Bytes(), &res)
-
+	res := reservePipe(t, h, ts.URL+"/?reserve&name=slow.bin")
 	pr, pw := io.Pipe()
 	upStatus := make(chan int, 1)
 	go func() {
@@ -1039,34 +750,20 @@ func TestClientDisconnectDuringDownloadKillsPipe(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Start download, read initial bytes, then disconnect.
 	ctx, cancel := context.WithCancel(context.Background())
 	dreq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/"+res.ID, nil)
 	dresp, err := ts.Client().Do(dreq)
 	if err != nil {
 		t.Fatal(err)
 	}
-	buf := make([]byte, 16)
-	if _, err := io.ReadFull(dresp.Body, buf); err != nil {
+	if _, err := io.ReadFull(dresp.Body, make([]byte, 16)); err != nil {
 		t.Fatal(err)
 	}
 	cancel()
 	dresp.Body.Close()
 
-	// Pipe must be killed and removed from store promptly.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		active, _ := store.Stats()
-		if active == 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if active, _ := store.Stats(); active != 0 {
-		t.Fatalf("pipe still active (%d) after downloader disconnected", active)
-	}
+	waitFor(t, func() bool { active, _ := store.Stats(); return active == 0 })
 
-	// Close upload pipe so goroutine exits cleanly.
 	_ = pw.Close()
 	select {
 	case code := <-upStatus:
@@ -1079,33 +776,22 @@ func TestClientDisconnectDuringDownloadKillsPipe(t *testing.T) {
 }
 
 func TestEarlyLinkHTTP1WithoutExpect(t *testing.T) {
-	store := newTestStore(t)
-	h, _ := newTestServer(t, Config{}, store)
+	h, _ := newTestServer(t, Config{}, newTestStore(t))
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 
 	pr, pw := io.Pipe()
-	req, err := http.NewRequest(http.MethodPut, ts.URL+"/", pr)
-	if err != nil {
-		t.Fatal(err)
-	}
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/", pr)
 
 	type uploadRes struct {
 		resp *http.Response
 		err  error
 	}
 	resCh := make(chan uploadRes, 1)
-	go func() {
-		resp, err := ts.Client().Do(req)
-		resCh <- uploadRes{resp, err}
-	}()
+	go func() { resp, err := ts.Client().Do(req); resCh <- uploadRes{resp, err} }()
 
-	// Write a first byte so the Go client flushes request headers immediately.
 	writeErr := make(chan error, 1)
-	go func() {
-		_, err := pw.Write([]byte("chunk1-"))
-		writeErr <- err
-	}()
+	go func() { _, err := pw.Write([]byte("chunk1-")); writeErr <- err }()
 
 	var resp *http.Response
 	select {
@@ -1120,7 +806,6 @@ func TestEarlyLinkHTTP1WithoutExpect(t *testing.T) {
 		t.Fatal("timed out waiting for early link without Expect header")
 	}
 	defer resp.Body.Close()
-
 	if err := <-writeErr; err != nil {
 		t.Fatal(err)
 	}
@@ -1131,65 +816,44 @@ func TestEarlyLinkHTTP1WithoutExpect(t *testing.T) {
 		_ = pw.Close()
 		t.Fatalf("read early link: %v", err)
 	}
-	link := strings.TrimSpace(linkLine)
-
 	_, _ = pw.Write([]byte("chunk2"))
 	_ = pw.Close()
-
 	if _, err := io.ReadAll(br); err != nil {
 		t.Fatalf("expected clean EOF on upload response, got: %v", err)
 	}
 
-	dresp, err := ts.Client().Get(link)
+	dresp, err := ts.Client().Get(strings.TrimSpace(linkLine))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer dresp.Body.Close()
-	got, err := io.ReadAll(dresp.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "chunk1-chunk2" {
-		t.Fatalf("downloaded %q, want %q", string(got), "chunk1-chunk2")
+	if got, err := io.ReadAll(dresp.Body); err != nil || string(got) != "chunk1-chunk2" {
+		t.Fatalf("downloaded %q (err=%v), want chunk1-chunk2", got, err)
 	}
 }
 
 func TestDirectUploadAbortsAfterEarlyLinkOnError(t *testing.T) {
 	t.Run("chunked upload exceeding MaxSize aborts connection", func(t *testing.T) {
-		store := newTestStore(t, func(c *pipe.Config) {
-			c.MaxSize = 16
-		})
-		h, _ := newTestServer(t, Config{}, store)
+		h, _ := newTestServer(t, Config{}, newTestStore(t, func(c *pipe.Config) { c.MaxSize = 16 }))
 		ts := httptest.NewServer(h)
 		defer ts.Close()
 
 		pr, pw := io.Pipe()
-		go func() {
-			_, _ = pw.Write(bytes.Repeat([]byte("Z"), 1024))
-			_ = pw.Close()
-		}()
+		go func() { _, _ = pw.Write(bytes.Repeat([]byte("Z"), 1024)); _ = pw.Close() }()
 
 		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/", pr)
 		resp, err := ts.Client().Do(req)
 		if err != nil {
-			// Transport may surface connection reset immediately.
 			return
 		}
 		defer resp.Body.Close()
-
-		// Reading the response body to EOF must fail because the server aborted
-		// the handler after sending the early link.
-		_, readErr := io.ReadAll(resp.Body)
-		if readErr == nil {
+		if _, readErr := io.ReadAll(resp.Body); readErr == nil {
 			t.Fatalf("expected aborted upload response error, got clean EOF")
 		}
 	})
 
 	t.Run("WaitTTL expiry interrupts blocked upload read", func(t *testing.T) {
-		store := newTestStore(t, func(c *pipe.Config) {
-			c.WaitTTL = 80 * time.Millisecond
-		})
-		h, _ := newTestServer(t, Config{}, store)
+		h, _ := newTestServer(t, Config{}, newTestStore(t, func(c *pipe.Config) { c.WaitTTL = 80 * time.Millisecond }))
 		ts := httptest.NewServer(h)
 		defer ts.Close()
 
@@ -1209,7 +873,6 @@ func TestDirectUploadAbortsAfterEarlyLinkOnError(t *testing.T) {
 			resp.Body.Close()
 			done <- err
 		}()
-
 		select {
 		case err := <-done:
 			if err == nil {
@@ -1221,26 +884,15 @@ func TestDirectUploadAbortsAfterEarlyLinkOnError(t *testing.T) {
 	})
 }
 
-func TestNilLoggerAccepted(t *testing.T) {
-	store := newTestStore(t)
-	h := New(Config{}, store, nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://bin.test/", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", rec.Code)
-	}
-}
-
 func TestInAppBrowsersAreNotBots(t *testing.T) {
-	uas := []string{
+	for _, ua := range []string{
 		"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Safari Line/13.20.0",
 		"Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36 Snapchat/12.70.0.40 (like Safari/604.1)",
 		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Teams/1.6.00 Chrome/120.0 Electron/28.0 Safari/537.36",
 		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Element/1.11.50 Chrome/120.0 Electron/28.0 Safari/537.36",
 		"Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0",
 		"curl/8.23.0",
-	}
-	for _, ua := range uas {
+	} {
 		if isBotUA(ua) {
 			t.Errorf("isBotUA(%q) = true, want false", ua)
 		}
@@ -1252,9 +904,7 @@ func TestDotNamespacesRejected(t *testing.T) {
 	h, _ := newTestServer(t, Config{}, store)
 	for _, path := range []string{"/%2E/", "/%2e%2E", "/%2E%2E/?reserve"} {
 		for _, method := range []string{http.MethodPut, http.MethodPost, http.MethodGet} {
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, httptest.NewRequest(method, "http://bin.test"+path, strings.NewReader("dots")))
-			if rec.Code != http.StatusBadRequest {
+			if rec := doReq(h, method, path, strings.NewReader("dots")); rec.Code != http.StatusBadRequest {
 				t.Errorf("%s %s: status %d, want 400", method, path, rec.Code)
 			}
 		}
@@ -1265,8 +915,7 @@ func TestDotNamespacesRejected(t *testing.T) {
 }
 
 func TestPageQuotesCommandURLs(t *testing.T) {
-	store := newTestStore(t)
-	h, _ := newTestServer(t, Config{}, store)
+	h, _ := newTestServer(t, Config{}, newTestStore(t))
 	req := httptest.NewRequest(http.MethodGet, "http://bin.test/", nil)
 	req.Header.Set("Accept", "text/html")
 	rec := httptest.NewRecorder()
@@ -1278,14 +927,13 @@ func TestPageQuotesCommandURLs(t *testing.T) {
 		"curl 'http://bin.test/name' &gt; file",
 	} {
 		if !strings.Contains(rec.Body.String(), want) {
-			t.Errorf("page missing %q:\n%s", want, rec.Body.String())
+			t.Errorf("page missing %q", want)
 		}
 	}
 }
 
 func TestHostWithShellCharactersRejected(t *testing.T) {
-	store := newTestStore(t)
-	h, _ := newTestServer(t, Config{}, store)
+	h, _ := newTestServer(t, Config{}, newTestStore(t))
 	for host, want := range map[string]int{
 		"x$(id).test":   http.StatusBadRequest,
 		"":              http.StatusBadRequest,
@@ -1362,17 +1010,7 @@ func TestUnsentBodyDoesNotHoldConnection(t *testing.T) {
 		}
 		target := "/" + res.ID + "?token=" + res.Token
 		send(t, "PUT", target)
-		deadline := time.Now().Add(2 * time.Second)
-		for {
-			// Total is reported once the upload has started.
-			if p, err := store.Lookup("", res.ID); err == nil && p.Info().Total == 10 {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("first upload did not start")
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+		waitFor(t, func() bool { p, err := store.Lookup("", res.ID); return err == nil && p.Info().Total == 10 })
 		if got := status(t, send(t, "PUT", target)); got != http.StatusConflict {
 			t.Fatalf("status %d, want 409", got)
 		}
@@ -1380,16 +1018,9 @@ func TestUnsentBodyDoesNotHoldConnection(t *testing.T) {
 }
 
 func TestHeadDoesNotAnnounceReservedSize(t *testing.T) {
-	store := newTestStore(t)
-	h, _ := newTestServer(t, Config{}, store)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://bin.test/?reserve&size=42", nil))
-	var res reserveResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
-		t.Fatal(err)
-	}
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, res.URL, nil))
+	h, _ := newTestServer(t, Config{}, newTestStore(t))
+	res := reservePipe(t, h, "/?reserve&size=42")
+	rec := doReq(h, http.MethodHead, res.URL, nil)
 	if rec.Code != http.StatusOK || rec.Header().Get("Content-Length") == "42" {
 		t.Fatalf("HEAD before upload: status %d Content-Length %q", rec.Code, rec.Header().Get("Content-Length"))
 	}
@@ -1399,8 +1030,12 @@ func TestHeadDoesNotAnnounceReservedSize(t *testing.T) {
 // write after the idle timeout has killed the pipe.
 func TestIdleKillInterruptsStalledDownload(t *testing.T) {
 	const size = 32 << 20
-	store := pipe.NewStore(pipe.Config{MaxBuffer: size, MaxActive: 4, MaxMemory: 2 * size, WaitTTL: time.Minute, IdleTimeout: 300 * time.Millisecond, IDLength: 4})
-	defer store.Close()
+	store := newTestStore(t, func(c *pipe.Config) {
+		c.MaxBuffer = size
+		c.MaxMemory = 2 * size
+		c.WaitTTL = time.Minute
+		c.IdleTimeout = 300 * time.Millisecond
+	})
 	h := New(Config{}, store, nil)
 	dlDone := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

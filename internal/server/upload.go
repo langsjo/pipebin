@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"pipebin/internal/pipe"
 )
@@ -25,8 +24,6 @@ type reserveResponse struct {
 	Token string `json:"token"`
 }
 
-// createPipe creates the pipe for an upload to t: at the chosen name, or with a
-// random ID and the given filename when t has no name.
 func (s *server) createPipe(t target, filename string, declared int64) (*pipe.Pipe, error) {
 	if t.name != "" {
 		return s.store.CreateNamed(t.ns, t.name, declared)
@@ -35,24 +32,14 @@ func (s *server) createPipe(t target, filename string, declared int64) (*pipe.Pi
 }
 
 func (s *server) handleDirectUpload(w http.ResponseWriter, r *http.Request, t target, reqLog *requestLog) {
-	if !s.uploadAllowed(t.ns) {
-		writeError(w, r, http.StatusForbidden, "upload password required")
-		return
-	}
-
-	declared := r.ContentLength
-	if declared < 0 {
-		declared = -1
-	}
-
+	declared := max(r.ContentLength, -1)
 	p, err := s.createPipe(t, "", declared)
 	if err != nil {
-		code, msg := pipeErrStatus(err)
-		writeError(w, r, code, msg)
+		writePipeError(w, r, err, http.StatusBadRequest, "upload failed")
 		return
 	}
 	reqLog.setPipe(p)
-	link := s.pipeLink(r, t.ns, p.ID())
+	link := s.pipeLink(r, p)
 
 	// Enable full-duplex and emit 100 Continue on HTTP/1.1 before writing the
 	// 200 link so net/http keeps reading the request body. Skip 100 Continue
@@ -73,7 +60,6 @@ func (s *server) handleDirectUpload(w http.ResponseWriter, r *http.Request, t ta
 
 	n, err := uploadWithDeadlineWatch(r, p, rc, declared)
 	reqLog.bytes = n
-	reqLog.bytesSet = true
 	if err != nil {
 		p.Kill(err)
 		panic(http.ErrAbortHandler)
@@ -81,11 +67,6 @@ func (s *server) handleDirectUpload(w http.ResponseWriter, r *http.Request, t ta
 }
 
 func (s *server) handleReserve(w http.ResponseWriter, r *http.Request, t target, q url.Values, reqLog *requestLog) {
-	if !s.uploadAllowed(t.ns) {
-		writeError(w, r, http.StatusForbidden, "upload password required")
-		return
-	}
-
 	declared := int64(-1)
 	if rawSize := strings.TrimSpace(q.Get("size")); rawSize != "" {
 		v, err := strconv.ParseInt(rawSize, 10, 64)
@@ -98,22 +79,16 @@ func (s *server) handleReserve(w http.ResponseWriter, r *http.Request, t target,
 
 	p, err := s.createPipe(t, sanitizeFilename(q.Get("name")), declared)
 	if err != nil {
-		code, msg := pipeErrStatus(err)
-		writeError(w, r, code, msg)
+		writePipeError(w, r, err, http.StatusBadRequest, "upload failed")
 		return
 	}
 	reqLog.setPipe(p)
 
-	body, err := json.Marshal(reserveResponse{
+	body, _ := json.Marshal(reserveResponse{
 		ID:    p.ID(),
-		URL:   s.pipeLink(r, t.ns, p.ID()),
+		URL:   s.pipeLink(r, p),
 		Token: p.Token(),
 	})
-	if err != nil {
-		p.Kill(err)
-		writeError(w, r, http.StatusInternalServerError, "encode response")
-		return
-	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -121,51 +96,36 @@ func (s *server) handleReserve(w http.ResponseWriter, r *http.Request, t target,
 	_, _ = w.Write(body)
 }
 
-// handleReservedUpload uploads the body into the reserved pipe at t's path.
 func (s *server) handleReservedUpload(w http.ResponseWriter, r *http.Request, t target, q url.Values, reqLog *requestLog) {
-	if !s.uploadAllowed(t.ns) {
-		writeError(w, r, http.StatusForbidden, "upload password required")
-		return
-	}
 	if t.name == "" {
 		writeError(w, r, http.StatusBadRequest, "missing name")
 		return
 	}
-	token := q.Get("token")
 
 	p, err := s.store.Lookup(t.ns, t.name)
 	if err != nil {
-		code, msg := pipeErrStatus(err)
-		writeError(w, r, code, msg)
+		writePipeError(w, r, err, http.StatusBadRequest, "upload failed")
 		return
 	}
 	reqLog.setPipe(p)
 
-	if subtle.ConstantTimeCompare([]byte(token), []byte(p.Token())) != 1 {
+	if subtle.ConstantTimeCompare([]byte(q.Get("token")), []byte(p.Token())) != 1 {
 		writeError(w, r, http.StatusForbidden, "bad upload token")
 		return
 	}
 
-	declared := r.ContentLength
-	if declared < 0 {
-		declared = -1
-	}
-
 	rc := http.NewResponseController(w)
-	n, err := uploadWithDeadlineWatch(r, p, rc, declared)
+	n, err := uploadWithDeadlineWatch(r, p, rc, max(r.ContentLength, -1))
 	reqLog.bytes = n
-	reqLog.bytesSet = true
 	if err != nil {
-		code, msg := pipeErrStatus(err)
-		writeError(w, r, code, msg)
+		writePipeError(w, r, err, http.StatusBadRequest, "upload failed")
 		return
 	}
 
-	link := s.pipeLink(r, t.ns, p.ID())
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, link+"\n")
+	_, _ = io.WriteString(w, s.pipeLink(r, p)+"\n")
 }
 
 // uploadWithDeadlineWatch runs p.Upload while interrupting any blocked network
@@ -197,26 +157,26 @@ func uploadWithDeadlineWatch(r *http.Request, p *pipe.Pipe, rc *http.ResponseCon
 	return n, err
 }
 
-func pipeErrStatus(err error) (int, string) {
+func writePipeError(w http.ResponseWriter, r *http.Request, err error, fallbackCode int, fallbackMsg string) {
+	code, msg := fallbackCode, fallbackMsg
 	switch {
 	case errors.Is(err, pipe.ErrTooManyActive), errors.Is(err, pipe.ErrNoMemory):
-		return http.StatusServiceUnavailable, err.Error()
+		code, msg = http.StatusServiceUnavailable, err.Error()
 	case errors.Is(err, pipe.ErrNotFound):
-		return http.StatusNotFound, err.Error()
+		code, msg = http.StatusNotFound, err.Error()
 	case errors.Is(err, pipe.ErrBusy), errors.Is(err, pipe.ErrAlreadyStarted), errors.Is(err, pipe.ErrNameTaken):
-		return http.StatusConflict, err.Error()
+		code, msg = http.StatusConflict, err.Error()
 	case errors.Is(err, pipe.ErrTooLarge):
-		return http.StatusRequestEntityTooLarge, err.Error()
+		code, msg = http.StatusRequestEntityTooLarge, err.Error()
 	case errors.Is(err, pipe.ErrExpired), errors.Is(err, pipe.ErrIdle), errors.Is(err, pipe.ErrKilled):
-		return http.StatusGone, err.Error()
-	default:
-		return http.StatusBadRequest, "upload failed"
+		code, msg = http.StatusGone, err.Error()
 	}
+	writeError(w, r, code, msg)
 }
 
 // sanitizeFilename strips directory components, control characters,
 // bidirectional formatting characters (which can disguise an extension),
-// slashes, surrounding whitespace, and limits the result to 200 UTF-8 bytes.
+// surrounding whitespace, and limits the result to 200 UTF-8 bytes.
 func sanitizeFilename(raw string) string {
 	if raw == "" {
 		return ""
@@ -229,7 +189,7 @@ func sanitizeFilename(raw string) string {
 	var b strings.Builder
 	b.Grow(len(raw))
 	for _, r := range raw {
-		if r == '/' || r == '\\' || r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
 			continue
 		}
 		b.WriteRune(r)
@@ -238,16 +198,13 @@ func sanitizeFilename(raw string) string {
 	if s == "" || s == "." || s == ".." {
 		return ""
 	}
-	if len(s) <= maxFilenameBytes {
-		return s
-	}
-
-	ext := path.Ext(s)
-	if len(ext) > 0 && len(ext) < maxFilenameBytes && len(ext) < len(s) {
-		stem := truncateUTF8(s[:len(s)-len(ext)], maxFilenameBytes-len(ext))
-		s = strings.TrimSpace(stem) + ext
-	} else {
-		s = strings.TrimSpace(truncateUTF8(s, maxFilenameBytes))
+	if len(s) > maxFilenameBytes {
+		ext := path.Ext(s)
+		if len(ext) > 0 && len(ext) < maxFilenameBytes && len(ext) < len(s) {
+			s = strings.TrimSpace(truncateUTF8(s[:len(s)-len(ext)], maxFilenameBytes-len(ext))) + ext
+		} else {
+			s = strings.TrimSpace(truncateUTF8(s, maxFilenameBytes))
+		}
 	}
 	if s == "" || s == "." || s == ".." {
 		return ""
@@ -260,12 +217,11 @@ func truncateUTF8(s string, maxBytes int) string {
 		return s
 	}
 	n := 0
-	for _, r := range s {
-		rl := utf8.RuneLen(r)
-		if n+rl > maxBytes {
+	for i := range s {
+		if i > maxBytes {
 			break
 		}
-		n += rl
+		n = i
 	}
 	return s[:n]
 }

@@ -16,21 +16,12 @@ import (
 )
 
 const (
-	maxIDLength      = 32
-	defaultListen    = ":8080"
-	defaultMaxBuffer = 64 << 20
-	defaultMaxActive = 8
-	defaultMaxMemory = 512 << 20
-	defaultMaxSize   = 0
-	defaultWaitTTL   = 10 * time.Minute
-	defaultIdle      = 10 * time.Minute
+	maxIDLength = 32
 	// minMaxBuffer keeps the per-pipe buffer above the 512-byte content-type
 	// sniff window; a smaller buffer would block uploads that never fill it.
-	minMaxBuffer    = 4 << 10
-	defaultIDLength = 4
+	minMaxBuffer = 4 << 10
 )
 
-// Config holds the parsed runtime configuration for pipebin.
 type Config struct {
 	Listen          string
 	BaseURL         string
@@ -47,7 +38,6 @@ type Config struct {
 	UploadPasswords []string
 }
 
-// TLSEnabled reports whether TLS is configured.
 func (c Config) TLSEnabled() bool {
 	return c.TLSCert != "" && c.TLSKey != ""
 }
@@ -57,32 +47,29 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 	fs.SetOutput(stderr)
 
 	var (
-		listenFlag         string
-		baseURLFlag        string
-		trustedProxiesFlag string
-		maxBufferFlag      string
-		maxActiveFlag      string
-		maxMemoryFlag      string
-		maxSizeFlag        string
-		waitTTLFlag        string
-		idleTimeoutFlag    string
-		idLengthFlag       string
-		tlsCertFlag        string
-		tlsKeyFlag         string
+		listen, baseURL, trustedRaw, maxBufferRaw, maxActiveRaw, maxMemoryRaw string
+		maxSizeRaw, waitTTLRaw, idleTimeoutRaw, idLengthRaw, tlsCert, tlsKey  string
 	)
-
-	fs.StringVar(&listenFlag, "listen", defaultListen, "address to listen on (env: PIPEBIN_LISTEN)")
-	fs.StringVar(&baseURLFlag, "base-url", "", "public base URL for generated links (env: PIPEBIN_BASE_URL)")
-	fs.StringVar(&trustedProxiesFlag, "trusted-proxies", "", "comma-separated trusted proxy IPs or CIDRs (env: PIPEBIN_TRUSTED_PROXIES)")
-	fs.StringVar(&maxBufferFlag, "max-buffer", "64MiB", "per-pipe RAM buffer cap (env: PIPEBIN_MAX_BUFFER)")
-	fs.StringVar(&maxActiveFlag, "max-active", strconv.Itoa(defaultMaxActive), "maximum concurrent pipes (env: PIPEBIN_MAX_ACTIVE)")
-	fs.StringVar(&maxMemoryFlag, "max-memory", "512MiB", "maximum total reserved buffer memory (env: PIPEBIN_MAX_MEMORY)")
-	fs.StringVar(&maxSizeFlag, "max-size", "0", "maximum upload size, 0 for unlimited (env: PIPEBIN_MAX_SIZE)")
-	fs.StringVar(&waitTTLFlag, "wait-ttl", defaultWaitTTL.String(), "time for an upload and a downloader to both start (env: PIPEBIN_WAIT_TTL)")
-	fs.StringVar(&idleTimeoutFlag, "idle-timeout", defaultIdle.String(), "close a transfer when no data moves for this long, 0 to disable (env: PIPEBIN_IDLE_TIMEOUT)")
-	fs.StringVar(&idLengthFlag, "id-length", strconv.Itoa(defaultIDLength), "minimum generated pipe ID length (env: PIPEBIN_ID_LENGTH)")
-	fs.StringVar(&tlsCertFlag, "tls-cert", "", "path to TLS certificate PEM file (env: PIPEBIN_TLS_CERT)")
-	fs.StringVar(&tlsKeyFlag, "tls-key", "", "path to TLS private key PEM file (env: PIPEBIN_TLS_KEY)")
+	opts := []struct {
+		dst                   *string
+		name, env, def, usage string
+	}{
+		{&listen, "listen", "PIPEBIN_LISTEN", ":8080", "address to listen on"},
+		{&baseURL, "base-url", "PIPEBIN_BASE_URL", "", "public base URL for generated links"},
+		{&trustedRaw, "trusted-proxies", "PIPEBIN_TRUSTED_PROXIES", "", "comma-separated trusted proxy IPs or CIDRs"},
+		{&maxBufferRaw, "max-buffer", "PIPEBIN_MAX_BUFFER", "64MiB", "per-pipe RAM buffer cap"},
+		{&maxActiveRaw, "max-active", "PIPEBIN_MAX_ACTIVE", "8", "maximum concurrent pipes"},
+		{&maxMemoryRaw, "max-memory", "PIPEBIN_MAX_MEMORY", "512MiB", "maximum total reserved buffer memory"},
+		{&maxSizeRaw, "max-size", "PIPEBIN_MAX_SIZE", "0", "maximum upload size, 0 for unlimited"},
+		{&waitTTLRaw, "wait-ttl", "PIPEBIN_WAIT_TTL", "10m0s", "time for an upload and a downloader to both start"},
+		{&idleTimeoutRaw, "idle-timeout", "PIPEBIN_IDLE_TIMEOUT", "10m0s", "close a transfer when no data moves for this long, 0 to disable"},
+		{&idLengthRaw, "id-length", "PIPEBIN_ID_LENGTH", "4", "minimum generated pipe ID length"},
+		{&tlsCert, "tls-cert", "PIPEBIN_TLS_CERT", "", "path to TLS certificate PEM file"},
+		{&tlsKey, "tls-key", "PIPEBIN_TLS_KEY", "", "path to TLS private key PEM file"},
+	}
+	for _, o := range opts {
+		fs.StringVar(o.dst, o.name, o.def, o.usage+" (env: "+o.env+")")
+	}
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -92,32 +79,14 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 	}
 
 	setFlags := make(map[string]bool)
-	fs.Visit(func(f *flag.Flag) {
-		setFlags[f.Name] = true
-	})
-
-	resolve := func(flagName, flagVal, envName, def string) string {
-		if setFlags[flagName] {
-			return flagVal
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+	for _, o := range opts {
+		if !setFlags[o.name] {
+			if v, ok := lookupEnv(o.env); ok && v != "" {
+				*o.dst = v
+			}
 		}
-		if v, ok := lookupEnv(envName); ok && v != "" {
-			return v
-		}
-		return def
 	}
-
-	listen := resolve("listen", listenFlag, "PIPEBIN_LISTEN", defaultListen)
-	baseURL := resolve("base-url", baseURLFlag, "PIPEBIN_BASE_URL", "")
-	trustedRaw := resolve("trusted-proxies", trustedProxiesFlag, "PIPEBIN_TRUSTED_PROXIES", "")
-	maxBufferRaw := resolve("max-buffer", maxBufferFlag, "PIPEBIN_MAX_BUFFER", "64MiB")
-	maxActiveRaw := resolve("max-active", maxActiveFlag, "PIPEBIN_MAX_ACTIVE", strconv.Itoa(defaultMaxActive))
-	maxMemoryRaw := resolve("max-memory", maxMemoryFlag, "PIPEBIN_MAX_MEMORY", "512MiB")
-	maxSizeRaw := resolve("max-size", maxSizeFlag, "PIPEBIN_MAX_SIZE", "0")
-	waitTTLRaw := resolve("wait-ttl", waitTTLFlag, "PIPEBIN_WAIT_TTL", defaultWaitTTL.String())
-	idleTimeoutRaw := resolve("idle-timeout", idleTimeoutFlag, "PIPEBIN_IDLE_TIMEOUT", defaultIdle.String())
-	idLengthRaw := resolve("id-length", idLengthFlag, "PIPEBIN_ID_LENGTH", strconv.Itoa(defaultIDLength))
-	tlsCert := resolve("tls-cert", tlsCertFlag, "PIPEBIN_TLS_CERT", "")
-	tlsKey := resolve("tls-key", tlsKeyFlag, "PIPEBIN_TLS_KEY", "")
 
 	if strings.TrimSpace(listen) == "" {
 		return Config{}, errors.New("listen address must not be empty")
@@ -166,9 +135,6 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 	if err != nil {
 		return Config{}, fmt.Errorf("invalid max-size %q: %w", maxSizeRaw, err)
 	}
-	if maxSize < 0 {
-		return Config{}, fmt.Errorf("max-size must be non-negative, got %d", maxSize)
-	}
 
 	waitTTL, err := time.ParseDuration(strings.TrimSpace(waitTTLRaw))
 	if err != nil {
@@ -200,15 +166,17 @@ func parseConfig(args []string, lookupEnv func(string) (string, bool), stderr io
 	}
 
 	var uploadPasswords []string
-	if pwRaw, ok := lookupEnv("PIPEBIN_UPLOAD_PASSWORDS"); ok {
-		uploadPasswords = parsePasswordList(pwRaw)
-		if strings.TrimSpace(pwRaw) != "" && len(uploadPasswords) == 0 {
-			return Config{}, errors.New("PIPEBIN_UPLOAD_PASSWORDS is set but lists no passwords")
-		}
-		for _, pw := range uploadPasswords {
-			if !server.ValidPathSegment(pw) {
-				return Config{}, errors.New("PIPEBIN_UPLOAD_PASSWORDS entries may contain only letters, digits and . _ ~ - (at most 128 bytes)")
+	if pwRaw, ok := lookupEnv("PIPEBIN_UPLOAD_PASSWORDS"); ok && strings.TrimSpace(pwRaw) != "" {
+		for part := range strings.SplitSeq(pwRaw, ",") {
+			if pw := strings.TrimSpace(part); pw != "" {
+				if !server.ValidPathSegment(pw) {
+					return Config{}, errors.New("PIPEBIN_UPLOAD_PASSWORDS entries may contain only letters, digits and . _ ~ - (at most 128 bytes)")
+				}
+				uploadPasswords = append(uploadPasswords, pw)
 			}
+		}
+		if len(uploadPasswords) == 0 {
+			return Config{}, errors.New("PIPEBIN_UPLOAD_PASSWORDS is set but lists no passwords")
 		}
 	}
 
@@ -259,23 +227,16 @@ func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
 	return out, nil
 }
 
-func parsePasswordList(raw string) []string {
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
-	parts := strings.Split(raw, ",")
-	var out []string
-	for _, part := range parts {
-		pw := strings.TrimSpace(part)
-		if pw != "" {
-			out = append(out, pw)
-		}
-	}
-	return out
+// K/M/G/T and KiB/MiB/GiB/TiB are 1024-based; KB/MB/GB/TB are 1000-based.
+var sizeUnits = map[string]int64{
+	"": 1, "b": 1,
+	"k": 1 << 10, "kib": 1 << 10,
+	"m": 1 << 20, "mib": 1 << 20,
+	"g": 1 << 30, "gib": 1 << 30,
+	"t": 1 << 40, "tib": 1 << 40,
+	"kb": 1_000, "mb": 1_000_000, "gb": 1_000_000_000, "tb": 1_000_000_000_000,
 }
 
-// parseSize parses a non-negative byte size.
-// Suffixes K/M/G/T and KiB/MiB/GiB/TiB are 1024-based; KB/MB/GB/TB are 1000-based.
 func parseSize(s string) (int64, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -291,35 +252,14 @@ func parseSize(s string) (int64, error) {
 	}
 
 	num, err := strconv.ParseInt(s[:i], 10, 64)
-	if err != nil || num < 0 {
+	if err != nil {
 		return 0, fmt.Errorf("invalid number in %q", s)
 	}
 
-	suffix := strings.ToLower(strings.TrimSpace(s[i:]))
-	var mult int64
-	switch suffix {
-	case "", "b":
-		mult = 1
-	case "k", "kib":
-		mult = 1 << 10
-	case "m", "mib":
-		mult = 1 << 20
-	case "g", "gib":
-		mult = 1 << 30
-	case "t", "tib":
-		mult = 1 << 40
-	case "kb":
-		mult = 1_000
-	case "mb":
-		mult = 1_000_000
-	case "gb":
-		mult = 1_000_000_000
-	case "tb":
-		mult = 1_000_000_000_000
-	default:
+	mult, ok := sizeUnits[strings.ToLower(strings.TrimSpace(s[i:]))]
+	if !ok {
 		return 0, fmt.Errorf("unknown size suffix %q", s[i:])
 	}
-
 	if num > math.MaxInt64/mult {
 		return 0, fmt.Errorf("size %q overflows int64", s)
 	}

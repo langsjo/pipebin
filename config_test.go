@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"flag"
+	"maps"
 	"net/netip"
 	"reflect"
 	"testing"
@@ -24,48 +25,20 @@ func TestParseSize(t *testing.T) {
 		in   string
 		want int64
 	}{
-		{"0", 0},
-		{"123", 123},
-		{"512B", 512},
-		{"512b", 512},
-		{"1K", 1 << 10},
-		{"1k", 1 << 10},
-		{"2KiB", 2 << 10},
-		{"64M", 64 << 20},
-		{"64MiB", 64 << 20},
-		{"2G", 2 << 30},
-		{"2GiB", 2 << 30},
-		{"1T", 1 << 40},
-		{"1TiB", 1 << 40},
-		{"1KB", 1_000},
-		{"5MB", 5_000_000},
-		{"3GB", 3_000_000_000},
-		{"1TB", 1_000_000_000_000},
+		{"0", 0}, {"123", 123}, {"512B", 512}, {"512b", 512},
+		{"1K", 1 << 10}, {"1k", 1 << 10}, {"2KiB", 2 << 10},
+		{"64M", 64 << 20}, {"64MiB", 64 << 20},
+		{"2G", 2 << 30}, {"2GiB", 2 << 30},
+		{"1T", 1 << 40}, {"1TiB", 1 << 40},
+		{"1KB", 1_000}, {"5MB", 5_000_000}, {"3GB", 3_000_000_000}, {"1TB", 1_000_000_000_000},
 		{"  16 MiB ", 16 << 20},
 	}
-
 	for _, tc := range cases {
-		got, err := parseSize(tc.in)
-		if err != nil {
-			t.Errorf("parseSize(%q) unexpected error: %v", tc.in, err)
-			continue
-		}
-		if got != tc.want {
-			t.Errorf("parseSize(%q) = %d, want %d", tc.in, got, tc.want)
+		if got, err := parseSize(tc.in); err != nil || got != tc.want {
+			t.Errorf("parseSize(%q) = (%d, %v), want (%d, nil)", tc.in, got, err, tc.want)
 		}
 	}
-
-	bad := []string{
-		"",
-		"   ",
-		"-1",
-		"-10MiB",
-		"abc",
-		"10XB",
-		"1.5MiB",
-		"999999999TiB",
-	}
-	for _, in := range bad {
+	for _, in := range []string{"", "   ", "-1", "-10MiB", "abc", "10XB", "1.5MiB", "999999999TiB"} {
 		if got, err := parseSize(in); err == nil {
 			t.Errorf("parseSize(%q) = %d, want error", in, got)
 		}
@@ -80,22 +53,17 @@ func TestParseConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseConfig defaults failed: %v", err)
 	}
-
 	want := Config{
 		Listen:      ":8080",
 		MaxBuffer:   64 << 20,
 		MaxActive:   8,
 		MaxMemory:   512 << 20,
-		MaxSize:     0,
 		WaitTTL:     10 * time.Minute,
 		IdleTimeout: 10 * time.Minute,
 		IDLength:    4,
 	}
-	if !reflect.DeepEqual(cfg, want) {
-		t.Fatalf("got %+v, want %+v", cfg, want)
-	}
-	if cfg.TLSEnabled() {
-		t.Fatalf("expected TLSEnabled() == false")
+	if !reflect.DeepEqual(cfg, want) || cfg.TLSEnabled() {
+		t.Fatalf("got %+v (tls=%v), want %+v", cfg, cfg.TLSEnabled(), want)
 	}
 }
 
@@ -118,44 +86,36 @@ func TestParseConfigPrecedence(t *testing.T) {
 		"PIPEBIN_UPLOAD_PASSWORDS": "alpha, beta , , gamma",
 	}
 
-	// Env overrides defaults.
 	var stderr bytes.Buffer
 	cfg, err := parseConfig(nil, mapEnv(env), &stderr)
 	if err != nil {
 		t.Fatalf("parseConfig env failed: %v", err)
 	}
-	if cfg.Listen != "127.0.0.1:9000" ||
-		cfg.BaseURL != "https://env.example.com" ||
-		cfg.MaxBuffer != 8<<20 ||
-		cfg.MaxActive != 16 ||
-		cfg.MaxMemory != 128_000_000 ||
-		cfg.MaxSize != 1<<30 ||
-		cfg.WaitTTL != 30*time.Second ||
-		cfg.IdleTimeout != 0 ||
-		cfg.IDLength != 6 ||
-		cfg.TLSCert != "/env/cert.pem" ||
-		cfg.TLSKey != "/env/key.pem" ||
-		!cfg.TLSEnabled() {
-		t.Fatalf("unexpected env config: %+v", cfg)
+	wantEnv := Config{
+		Listen:  "127.0.0.1:9000",
+		BaseURL: "https://env.example.com",
+		TrustedProxies: []netip.Prefix{
+			netip.MustParsePrefix("127.0.0.1/32"),
+			netip.MustParsePrefix("10.0.0.0/8"),
+			netip.MustParsePrefix("::1/128"),
+		},
+		MaxBuffer:       8 << 20,
+		MaxActive:       16,
+		MaxMemory:       128_000_000,
+		MaxSize:         1 << 30,
+		WaitTTL:         30 * time.Second,
+		IdleTimeout:     0,
+		IDLength:        6,
+		TLSCert:         "/env/cert.pem",
+		TLSKey:          "/env/key.pem",
+		UploadPasswords: []string{"alpha", "beta", "gamma"},
 	}
-	wantProxies := []netip.Prefix{
-		netip.MustParsePrefix("127.0.0.1/32"),
-		netip.MustParsePrefix("10.0.0.0/8"),
-		netip.MustParsePrefix("::1/128"),
-	}
-	if !reflect.DeepEqual(cfg.TrustedProxies, wantProxies) {
-		t.Fatalf("TrustedProxies = %v, want %v", cfg.TrustedProxies, wantProxies)
-	}
-	wantPasswords := []string{"alpha", "beta", "gamma"}
-	if !reflect.DeepEqual(cfg.UploadPasswords, wantPasswords) {
-		t.Fatalf("UploadPasswords = %v, want %v", cfg.UploadPasswords, wantPasswords)
+	if !reflect.DeepEqual(cfg, wantEnv) || !cfg.TLSEnabled() {
+		t.Fatalf("env config = %+v (tls=%v), want %+v", cfg, cfg.TLSEnabled(), wantEnv)
 	}
 
-	// Flags override env (including overriding with empty string or overriding an invalid env value).
-	envWithBad := make(map[string]string, len(env))
-	for k, v := range env {
-		envWithBad[k] = v
-	}
+	// Flags override env, including empty values and invalid env values.
+	envWithBad := maps.Clone(env)
 	envWithBad["PIPEBIN_MAX_BUFFER"] = "not-a-size"
 
 	args := []string{
@@ -176,25 +136,19 @@ func TestParseConfigPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseConfig flags override failed: %v", err)
 	}
-	if cfg.Listen != ":9999" ||
-		cfg.BaseURL != "" ||
-		cfg.MaxBuffer != 4<<20 ||
-		cfg.MaxActive != 4 ||
-		cfg.MaxMemory != 32<<20 ||
-		cfg.MaxSize != 0 ||
-		cfg.WaitTTL != 2*time.Minute ||
-		cfg.IdleTimeout != 90*time.Second ||
-		cfg.IDLength != 5 ||
-		cfg.TLSCert != "" ||
-		cfg.TLSKey != "" ||
-		cfg.TLSEnabled() {
-		t.Fatalf("unexpected flag-overridden config: %+v", cfg)
+	wantFlags := Config{
+		Listen:          ":9999",
+		TrustedProxies:  []netip.Prefix{netip.MustParsePrefix("192.168.1.5/32")},
+		MaxBuffer:       4 << 20,
+		MaxActive:       4,
+		MaxMemory:       32 << 20,
+		WaitTTL:         2 * time.Minute,
+		IdleTimeout:     90 * time.Second,
+		IDLength:        5,
+		UploadPasswords: []string{"alpha", "beta", "gamma"},
 	}
-	if !reflect.DeepEqual(cfg.TrustedProxies, []netip.Prefix{netip.MustParsePrefix("192.168.1.5/32")}) {
-		t.Fatalf("TrustedProxies = %v", cfg.TrustedProxies)
-	}
-	if !reflect.DeepEqual(cfg.UploadPasswords, wantPasswords) {
-		t.Fatalf("UploadPasswords should still come from env: %v", cfg.UploadPasswords)
+	if !reflect.DeepEqual(cfg, wantFlags) || cfg.TLSEnabled() {
+		t.Fatalf("flag config = %+v (tls=%v), want %+v", cfg, cfg.TLSEnabled(), wantFlags)
 	}
 }
 
@@ -244,14 +198,8 @@ func TestParseConfigValidationErrors(t *testing.T) {
 }
 
 func TestParseConfigHelp(t *testing.T) {
-	t.Parallel()
-
 	var stderr bytes.Buffer
-	_, err := parseConfig([]string{"-h"}, mapEnv(nil), &stderr)
-	if !errors.Is(err, flag.ErrHelp) {
-		t.Fatalf("expected flag.ErrHelp, got %v", err)
-	}
-	if stderr.Len() == 0 {
-		t.Fatalf("expected help output on stderr")
+	if _, err := parseConfig([]string{"-h"}, mapEnv(nil), &stderr); !errors.Is(err, flag.ErrHelp) || stderr.Len() == 0 {
+		t.Fatalf("parseConfig(-h) = %v with %d bytes of usage, want flag.ErrHelp and usage", err, stderr.Len())
 	}
 }

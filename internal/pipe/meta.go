@@ -2,7 +2,6 @@ package pipe
 
 import (
 	"mime"
-	"net/http"
 	"path"
 	"strings"
 )
@@ -28,19 +27,13 @@ var mediaTypeExts = map[string]string{
 	"audio/ogg":                    ".ogg",
 	"video/mp4":                    ".mp4",
 	"video/webm":                   ".webm",
-	"application/octet-stream":     ".bin",
 }
 
 func contentTypeFromName(name string) string {
-	ext := path.Ext(name)
-	if ext == "" {
-		return ""
+	if ext := path.Ext(name); ext != "" {
+		return mime.TypeByExtension(ext)
 	}
-	return mime.TypeByExtension(ext)
-}
-
-func sniffContentType(sample []byte) string {
-	return http.DetectContentType(sample)
+	return ""
 }
 
 func extForContentType(ct string) string {
@@ -49,8 +42,7 @@ func extForContentType(ct string) string {
 		mediaType, _, _ = strings.Cut(ct, ";")
 		mediaType = strings.TrimSpace(mediaType)
 	}
-	mediaType = strings.ToLower(mediaType)
-	if ext, ok := mediaTypeExts[mediaType]; ok {
+	if ext, ok := mediaTypeExts[strings.ToLower(mediaType)]; ok {
 		return ext
 	}
 	return ".bin"

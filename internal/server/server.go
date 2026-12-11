@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -19,33 +18,30 @@ import (
 	"pipebin/internal/pipe"
 )
 
-// Config configures the HTTP server handler.
 type Config struct {
 	BaseURL         string
 	TrustedProxies  []netip.Prefix
-	UploadPasswords []string // empty = open
+	UploadPasswords []string
 }
 
 type server struct {
-	cfg     Config
-	base    string
-	trusted []netip.Prefix
-	store   *pipe.Store
-	log     *slog.Logger
+	base      string
+	trusted   []netip.Prefix
+	passwords [][sha256.Size]byte
+	store     *pipe.Store
+	log       *slog.Logger
 }
 
 // requestLog collects metadata for the request log line. Chosen names and
 // namespaces can be secrets, so only random IDs are recorded.
 type requestLog struct {
-	route    string
-	id       string
-	hasNS    bool
-	named    bool
-	bytes    int64
-	bytesSet bool
+	route string
+	id    string
+	hasNS bool
+	named bool
+	bytes int64 // >= 0 overrides statusWriter.bytes (for uploads)
 }
 
-// setPipe records the pipe a request resolved to.
 func (l *requestLog) setPipe(p *pipe.Pipe) {
 	l.named = !p.Random()
 	if p.Random() {
@@ -53,7 +49,6 @@ func (l *requestLog) setPipe(p *pipe.Pipe) {
 	}
 }
 
-// New returns an http.Handler serving pipebin backed by store.
 func New(cfg Config, store *pipe.Store, log *slog.Logger) http.Handler {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
@@ -68,27 +63,28 @@ func New(cfg Config, store *pipe.Store, log *slog.Logger) http.Handler {
 		}
 		trusted = append(trusted, p)
 	}
-	passwords := make([]string, len(cfg.UploadPasswords))
-	copy(passwords, cfg.UploadPasswords)
-	cfg.UploadPasswords = passwords
+	passwords := make([][sha256.Size]byte, len(cfg.UploadPasswords))
+	for i, pw := range cfg.UploadPasswords {
+		passwords[i] = sha256.Sum256([]byte(pw))
+	}
 
 	return &server{
-		cfg:     cfg,
-		base:    strings.TrimRight(cfg.BaseURL, "/"),
-		trusted: trusted,
-		store:   store,
-		log:     log,
+		base:      strings.TrimRight(cfg.BaseURL, "/"),
+		trusted:   trusted,
+		passwords: passwords,
+		store:     store,
+		log:       log,
 	}
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	sw := &statusWriter{w: w, status: http.StatusOK}
-	reqLog := &requestLog{}
+	reqLog := &requestLog{bytes: -1}
 
 	defer func() {
 		n := sw.bytes
-		if reqLog.bytesSet {
+		if reqLog.bytes >= 0 {
 			n = reqLog.bytes
 		}
 		s.log.LogAttrs(context.Background(), slog.LevelInfo, "request",
@@ -128,8 +124,8 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	t, err := parseTarget(r.URL.EscapedPath())
-	if err != nil {
+	t, ok := parseTarget(r.URL.EscapedPath())
+	if !ok {
 		writeError(sw, r, http.StatusBadRequest, "invalid path: use /, /<name>, /<password>/ or /<password>/<name>, with 1-128 letters, digits and . _ ~ - per part, other than . and ..")
 		return
 	}
@@ -137,13 +133,24 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqLog.named = t.name != ""
 	q := r.URL.Query()
 
+	if q.Has("reserve") {
+		reqLog.route = "reserve"
+		if r.Method != http.MethodPost {
+			sw.Header().Set("Allow", "POST")
+			writeError(sw, r, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		if !s.uploadAllowed(t.ns) {
+			writeError(sw, r, http.StatusForbidden, "upload password required")
+			return
+		}
+		s.handleReserve(sw, r, t, q, reqLog)
+		return
+	}
+
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
 		switch {
-		case q.Has("reserve"):
-			reqLog.route = "reserve"
-			sw.Header().Set("Allow", "POST")
-			writeError(sw, r, http.StatusMethodNotAllowed, "method not allowed")
 		case t.ns == "" && t.name == "":
 			reqLog.route = "page"
 			s.handlePage(sw, r)
@@ -163,22 +170,14 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case http.MethodPut, http.MethodPost:
-		switch {
-		case q.Has("reserve"):
-			reqLog.route = "reserve"
-			if r.Method != http.MethodPost {
-				sw.Header().Set("Allow", "POST")
-				writeError(sw, r, http.StatusMethodNotAllowed, "method not allowed")
-				return
-			}
-			s.handleReserve(sw, r, t, q, reqLog)
-
-		case q.Has("token"):
-			reqLog.route = "upload"
+		reqLog.route = "upload"
+		if !s.uploadAllowed(t.ns) {
+			writeError(sw, r, http.StatusForbidden, "upload password required")
+			return
+		}
+		if q.Has("token") {
 			s.handleReservedUpload(sw, r, t, q, reqLog)
-
-		default:
-			reqLog.route = "upload"
+		} else {
 			s.handleDirectUpload(sw, r, t, reqLog)
 		}
 	}
@@ -193,17 +192,13 @@ type target struct {
 
 const maxSegmentBytes = 128
 
-var errInvalidPath = errors.New("invalid path")
-
-// parseTarget parses an escaped URL path into a target. Deeper paths, empty
-// segments and segments that fail ValidPathSegment are errInvalidPath.
-func parseTarget(escaped string) (target, error) {
+func parseTarget(escaped string) (target, bool) {
 	if escaped == "" || escaped == "/" {
-		return target{}, nil
+		return target{}, true
 	}
 	trimmed, ok := strings.CutPrefix(escaped, "/")
 	if !ok {
-		return target{}, errInvalidPath
+		return target{}, false
 	}
 	parts := strings.Split(trimmed, "/")
 	trailingSlash := parts[len(parts)-1] == ""
@@ -211,22 +206,22 @@ func parseTarget(escaped string) (target, error) {
 		parts = parts[:len(parts)-1]
 	}
 	if len(parts) > 2 || (len(parts) == 2 && trailingSlash) {
-		return target{}, errInvalidPath
+		return target{}, false
 	}
 	for i, part := range parts {
 		u, err := url.PathUnescape(part)
 		if err != nil || !ValidPathSegment(u) {
-			return target{}, errInvalidPath
+			return target{}, false
 		}
 		parts[i] = u
 	}
 	switch {
 	case len(parts) == 2:
-		return target{ns: parts[0], name: parts[1]}, nil
+		return target{ns: parts[0], name: parts[1]}, true
 	case trailingSlash:
-		return target{ns: parts[0]}, nil
+		return target{ns: parts[0]}, true
 	default:
-		return target{name: parts[0]}, nil
+		return target{name: parts[0]}, true
 	}
 }
 
@@ -250,7 +245,7 @@ func ValidPathSegment(s string) bool {
 }
 
 func (s *server) uploadAllowed(ns string) bool {
-	if len(s.cfg.UploadPasswords) == 0 {
+	if len(s.passwords) == 0 {
 		return true
 	}
 	if ns == "" {
@@ -259,9 +254,8 @@ func (s *server) uploadAllowed(ns string) bool {
 	// Digests keep the comparison time independent of the passwords' lengths.
 	nsSum := sha256.Sum256([]byte(ns))
 	allowed := false
-	for _, pw := range s.cfg.UploadPasswords {
-		pwSum := sha256.Sum256([]byte(pw))
-		if subtle.ConstantTimeCompare(nsSum[:], pwSum[:]) == 1 {
+	for i := range s.passwords {
+		if subtle.ConstantTimeCompare(nsSum[:], s.passwords[i][:]) == 1 {
 			allowed = true
 		}
 	}
@@ -276,16 +270,9 @@ func (s *server) baseURL(r *http.Request) string {
 	if r.TLS != nil {
 		scheme = "https"
 	} else if peer, ok := parseIP(r.RemoteAddr); ok && s.isTrusted(peer) {
-		if xfp := r.Header.Get("X-Forwarded-Proto"); xfp != "" {
-			if i := strings.IndexByte(xfp, ','); i >= 0 {
-				xfp = xfp[:i]
-			}
-			switch strings.ToLower(strings.TrimSpace(xfp)) {
-			case "https":
-				scheme = "https"
-			case "http":
-				scheme = "http"
-			}
+		xfp, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+		if strings.EqualFold(strings.TrimSpace(xfp), "https") {
+			scheme = "https"
 		}
 	}
 	return scheme + "://" + r.Host
@@ -307,15 +294,8 @@ func validLinkHost(host string) bool {
 	return true
 }
 
-func (s *server) pipeLink(r *http.Request, ns, id string) string {
-	return s.baseURL(r) + "/" + pathKey(ns, id)
-}
-
-func pathKey(ns, id string) string {
-	if ns == "" {
-		return id
-	}
-	return ns + "/" + id
+func (s *server) pipeLink(r *http.Request, p *pipe.Pipe) string {
+	return s.baseURL(r) + "/" + p.Path()
 }
 
 func (s *server) clientIP(r *http.Request) string {
@@ -358,16 +338,11 @@ func (s *server) isTrusted(addr netip.Addr) bool {
 
 func parseIP(raw string) (netip.Addr, bool) {
 	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return netip.Addr{}, false
-	}
 	if ap, err := netip.ParseAddrPort(raw); err == nil {
 		return ap.Addr().Unmap(), true
 	}
 	if host, _, err := net.SplitHostPort(raw); err == nil {
-		if addr, err := netip.ParseAddr(host); err == nil {
-			return addr.Unmap(), true
-		}
+		raw = host
 	}
 	if addr, err := netip.ParseAddr(raw); err == nil {
 		return addr.Unmap(), true

@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -34,13 +35,11 @@ var (
 
 func TestMain(m *testing.M) {
 	var err error
-	curlBin, err = exec.LookPath("curl")
-	if err != nil {
+	if curlBin, err = exec.LookPath("curl"); err != nil {
 		fmt.Fprintf(os.Stderr, "integration tests require curl in PATH (enter nix develop): %v\n", err)
 		os.Exit(1)
 	}
-	nginxBin, err = exec.LookPath("nginx")
-	if err != nil {
+	if nginxBin, err = exec.LookPath("nginx"); err != nil {
 		fmt.Fprintf(os.Stderr, "integration tests require nginx in PATH (enter nix develop): %v\n", err)
 		os.Exit(1)
 	}
@@ -50,10 +49,8 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "create temp dir: %v\n", err)
 		os.Exit(1)
 	}
-
 	pipebinBin = filepath.Join(tmpDir, "pipebin")
-	build := exec.Command("go", "build", "-o", pipebinBin, "..")
-	if out, err := build.CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-o", pipebinBin, "..").CombinedOutput(); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		fmt.Fprintf(os.Stderr, "build pipebin binary: %v\n%s\n", err, out)
 		os.Exit(1)
@@ -62,6 +59,13 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	_ = os.RemoveAll(tmpDir)
 	os.Exit(code)
+}
+
+func testCtx(t *testing.T, d time.Duration) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	t.Cleanup(cancel)
+	return ctx
 }
 
 type lockedBuffer struct {
@@ -82,11 +86,8 @@ func (b *lockedBuffer) String() string {
 }
 
 type pipebinProc struct {
-	cmd     *exec.Cmd
-	addr    string
-	stderr  *lockedBuffer
-	done    chan struct{}
-	waitErr error
+	addr   string
+	stderr *lockedBuffer
 }
 
 func startPipebin(t *testing.T, extraEnv ...string) *pipebinProc {
@@ -95,10 +96,9 @@ func startPipebin(t *testing.T, extraEnv ...string) *pipebinProc {
 	cmd := exec.Command(pipebinBin)
 	var env []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "PIPEBIN_") {
-			continue
+		if !strings.HasPrefix(kv, "PIPEBIN_") {
+			env = append(env, kv)
 		}
-		env = append(env, kv)
 	}
 	hasListen := false
 	for _, kv := range extraEnv {
@@ -109,14 +109,12 @@ func startPipebin(t *testing.T, extraEnv ...string) *pipebinProc {
 	if !hasListen {
 		env = append(env, "PIPEBIN_LISTEN=127.0.0.1:0")
 	}
-	env = append(env, extraEnv...)
-	cmd.Env = env
+	cmd.Env = append(env, extraEnv...)
 
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatalf("pipebin stderr pipe: %v", err)
 	}
-
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start pipebin: %v", err)
 	}
@@ -124,11 +122,7 @@ func startPipebin(t *testing.T, extraEnv ...string) *pipebinProc {
 	buf := &lockedBuffer{}
 	addrCh := make(chan string, 1)
 	done := make(chan struct{})
-	proc := &pipebinProc{
-		cmd:    cmd,
-		stderr: buf,
-		done:   done,
-	}
+	var waitErr error
 
 	go func() {
 		sc := bufio.NewScanner(stderrPipe)
@@ -145,11 +139,7 @@ func startPipebin(t *testing.T, extraEnv ...string) *pipebinProc {
 			}
 		}
 	}()
-
-	go func() {
-		proc.waitErr = cmd.Wait()
-		close(done)
-	}()
+	go func() { waitErr = cmd.Wait(); close(done) }()
 
 	t.Cleanup(func() {
 		stopProcess(cmd, done)
@@ -160,37 +150,26 @@ func startPipebin(t *testing.T, extraEnv ...string) *pipebinProc {
 
 	select {
 	case addr := <-addrCh:
-		proc.addr = addr
+		return &pipebinProc{addr: addr, stderr: buf}
 	case <-done:
-		t.Fatalf("pipebin exited before listening: %v\nstderr:\n%s", proc.waitErr, buf.String())
+		t.Fatalf("pipebin exited before listening: %v\nstderr:\n%s", waitErr, buf.String())
 	case <-time.After(10 * time.Second):
 		t.Fatalf("timed out waiting for pipebin to listen\nstderr:\n%s", buf.String())
 	}
-
-	return proc
+	return nil
 }
 
 func extractLogField(line, key string) string {
 	prefix := key + "="
 	for _, tok := range strings.Fields(line) {
-		if strings.HasPrefix(tok, prefix) {
-			return strings.Trim(strings.TrimPrefix(tok, prefix), `"`)
+		if v, ok := strings.CutPrefix(tok, prefix); ok {
+			return strings.Trim(v, `"`)
 		}
 	}
 	return ""
 }
 
-type nginxProc struct {
-	cmd      *exec.Cmd
-	addr     string
-	baseURL  string
-	errorLog string
-	stderr   *lockedBuffer
-	done     chan struct{}
-	waitErr  error
-}
-
-func startNginx(t *testing.T, upstreamAddr string) *nginxProc {
+func startNginx(t *testing.T, upstreamAddr string) string {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -205,22 +184,21 @@ func startNginx(t *testing.T, upstreamAddr string) *nginxProc {
 
 	errLogPath := filepath.Join(dir, "error.log")
 	confPath := filepath.Join(dir, "nginx.conf")
-	pidPath := filepath.Join(dir, "nginx.pid")
 
 	// Mirrors NixOS nginx recommendedProxySettings + http2=false + TLS at nginx.
 	// Uses $http_host rather than $host so the ephemeral loopback port survives
 	// in Host (on production port 443, $host and $http_host are equivalent).
 	conf := fmt.Sprintf(`daemon off;
-pid %s;
-error_log %s notice;
+pid %[1]s/nginx.pid;
+error_log %[2]s notice;
 events {}
 http {
   access_log off;
-  client_body_temp_path %s;
-  proxy_temp_path %s;
-  fastcgi_temp_path %s;
-  uwsgi_temp_path %s;
-  scgi_temp_path %s;
+  client_body_temp_path %[1]s/body;
+  proxy_temp_path %[1]s/proxy;
+  fastcgi_temp_path %[1]s/fastcgi;
+  uwsgi_temp_path %[1]s/uwsgi;
+  scgi_temp_path %[1]s/scgi;
 
   proxy_redirect off;
   proxy_connect_timeout 60s;
@@ -234,12 +212,12 @@ http {
   proxy_set_header X-Forwarded-Server $hostname;
 
   server {
-    listen %s ssl;
-    ssl_certificate %s;
-    ssl_certificate_key %s;
+    listen %[3]s ssl;
+    ssl_certificate %[4]s;
+    ssl_certificate_key %[5]s;
 
     location / {
-      proxy_pass http://%s;
+      proxy_pass http://%[6]s;
       proxy_http_version 2;
       proxy_request_buffering off;
       proxy_buffering off;
@@ -257,19 +235,7 @@ http {
     }
   }
 }
-`,
-		pidPath,
-		errLogPath,
-		filepath.Join(dir, "body"),
-		filepath.Join(dir, "proxy"),
-		filepath.Join(dir, "fastcgi"),
-		filepath.Join(dir, "uwsgi"),
-		filepath.Join(dir, "scgi"),
-		addr,
-		certPath,
-		keyPath,
-		upstreamAddr,
-	)
+`, dir, errLogPath, addr, certPath, keyPath, upstreamAddr)
 
 	if err := os.WriteFile(confPath, []byte(conf), 0o600); err != nil {
 		t.Fatalf("write nginx.conf: %v", err)
@@ -279,31 +245,20 @@ http {
 	stderrBuf := &lockedBuffer{}
 	cmd.Stderr = stderrBuf
 	cmd.Stdout = stderrBuf
-
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start nginx: %v", err)
 	}
 
 	done := make(chan struct{})
-	proc := &nginxProc{
-		cmd:      cmd,
-		addr:     addr,
-		baseURL:  "https://" + addr,
-		errorLog: errLogPath,
-		stderr:   stderrBuf,
-		done:     done,
-	}
-	go func() {
-		proc.waitErr = cmd.Wait()
-		close(done)
-	}()
+	var waitErr error
+	go func() { waitErr = cmd.Wait(); close(done) }()
 
 	t.Cleanup(func() {
 		stopProcess(cmd, done)
 		if t.Failed() {
 			t.Logf("nginx stderr:\n%s", stderrBuf.String())
 			if data, err := os.ReadFile(errLogPath); err == nil && len(data) > 0 {
-				t.Logf("nginx error.log:\n%s", string(data))
+				t.Logf("nginx error.log:\n%s", data)
 			}
 		}
 	})
@@ -313,17 +268,16 @@ http {
 		select {
 		case <-done:
 			errLog, _ := os.ReadFile(errLogPath)
-			t.Fatalf("nginx exited before listening: %v\nstderr:\n%s\nerror.log:\n%s", proc.waitErr, stderrBuf.String(), string(errLog))
+			t.Fatalf("nginx exited before listening: %v\nstderr:\n%s\nerror.log:\n%s", waitErr, stderrBuf.String(), errLog)
 		default:
 		}
-		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if err == nil {
+		if conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond); err == nil {
 			_ = conn.Close()
-			return proc
+			return "https://" + addr
 		}
 		if time.Now().After(deadline) {
 			errLog, _ := os.ReadFile(errLogPath)
-			t.Fatalf("timed out waiting for nginx on %s\nstderr:\n%s\nerror.log:\n%s", addr, stderrBuf.String(), string(errLog))
+			t.Fatalf("timed out waiting for nginx on %s\nstderr:\n%s\nerror.log:\n%s", addr, stderrBuf.String(), errLog)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -331,20 +285,13 @@ http {
 
 type stack struct {
 	pipebin *pipebinProc
-	nginx   *nginxProc
 	baseURL string
 }
 
 func startStack(t *testing.T, extraEnv ...string) *stack {
 	t.Helper()
-	env := append([]string{"PIPEBIN_TRUSTED_PROXIES=127.0.0.1"}, extraEnv...)
-	pb := startPipebin(t, env...)
-	ng := startNginx(t, pb.addr)
-	return &stack{
-		pipebin: pb,
-		nginx:   ng,
-		baseURL: ng.baseURL,
-	}
+	pb := startPipebin(t, append([]string{"PIPEBIN_TRUSTED_PROXIES=127.0.0.1"}, extraEnv...)...)
+	return &stack{pipebin: pb, baseURL: startNginx(t, pb.addr)}
 }
 
 func stopProcess(cmd *exec.Cmd, done <-chan struct{}) {
@@ -379,12 +326,10 @@ func freeLoopbackAddr(t *testing.T) string {
 
 func generateSelfSignedCert(t *testing.T, dir string) (certPath, keyPath string) {
 	t.Helper()
-
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate ecdsa key: %v", err)
 	}
-
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
 		Subject:      pkix.Name{CommonName: "127.0.0.1"},
@@ -395,20 +340,16 @@ func generateSelfSignedCert(t *testing.T, dir string) (certPath, keyPath string)
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
 		DNSNames:     []string{"localhost"},
 	}
-
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {
 		t.Fatalf("create self-signed cert: %v", err)
 	}
-
 	keyDER, err := x509.MarshalECPrivateKey(priv)
 	if err != nil {
 		t.Fatalf("marshal private key: %v", err)
 	}
-
 	certPath = filepath.Join(dir, "cert.pem")
 	keyPath = filepath.Join(dir, "key.pem")
-
 	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
 		t.Fatalf("write cert: %v", err)
 	}
@@ -439,8 +380,7 @@ func startCurlStream(t *testing.T, ctx context.Context, withStdin bool, args ...
 	var stdin io.WriteCloser
 	var err error
 	if withStdin {
-		stdin, err = cmd.StdinPipe()
-		if err != nil {
+		if stdin, err = cmd.StdinPipe(); err != nil {
 			t.Fatalf("curl stdin pipe: %v", err)
 		}
 	}
@@ -469,10 +409,7 @@ func startCurlStream(t *testing.T, ctx context.Context, withStdin bool, args ...
 		stderr: stderrBuf,
 		done:   done,
 	}
-	go func() {
-		cs.waitErr = cmd.Wait()
-		close(done)
-	}()
+	go func() { cs.waitErr = cmd.Wait(); close(done) }()
 
 	t.Cleanup(func() {
 		if stdin != nil {
@@ -481,7 +418,6 @@ func startCurlStream(t *testing.T, ctx context.Context, withStdin bool, args ...
 		stopProcess(cmd, done)
 		stdoutR.Close()
 	})
-
 	return cs
 }
 
@@ -492,10 +428,7 @@ func readLineTimeout(t *testing.T, r *bufio.Reader, timeout time.Duration) strin
 		err  error
 	}
 	ch := make(chan res, 1)
-	go func() {
-		line, err := r.ReadString('\n')
-		ch <- res{line, err}
-	}()
+	go func() { line, err := r.ReadString('\n'); ch <- res{line, err} }()
 	select {
 	case r := <-ch:
 		if r.err != nil {
@@ -511,12 +444,8 @@ func readLineTimeout(t *testing.T, r *bufio.Reader, timeout time.Duration) strin
 func runCurl(t *testing.T, ctx context.Context, stdin io.Reader, dir string, args ...string) (stdout, stderr []byte, err error) {
 	t.Helper()
 	cmd := exec.CommandContext(ctx, curlBin, args...)
-	if stdin != nil {
-		cmd.Stdin = stdin
-	}
-	if dir != "" {
-		cmd.Dir = dir
-	}
+	cmd.Stdin = stdin
+	cmd.Dir = dir
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -536,34 +465,48 @@ func runCurlStatus(t *testing.T, ctx context.Context, stdin io.Reader, args ...s
 	if idx < 0 {
 		t.Fatalf("unexpected curl output without status line: %q", out)
 	}
-	body = out[:idx]
-	codeStr := strings.TrimSpace(string(out[idx+1:]))
-	if _, err := fmt.Sscanf(codeStr, "%d", &status); err != nil {
-		t.Fatalf("parse curl http_code %q: %v", codeStr, err)
+	status, err = strconv.Atoi(strings.TrimSpace(string(out[idx+1:])))
+	if err != nil {
+		t.Fatalf("parse curl http_code %q: %v", out[idx+1:], err)
 	}
 	rawHdr, err := os.ReadFile(hdrFile)
 	if err != nil {
 		t.Fatalf("read curl headers: %v", err)
 	}
-	headers = parseFinalHeaders(string(rawHdr))
-	return status, headers, body
+	return status, parseFinalHeaders(string(rawHdr)), out[:idx]
 }
 
-// parseFinalHeaders parses the last HTTP response header block from curl -D output.
+func expectStatus(t *testing.T, ctx context.Context, stdin io.Reader, want int, args ...string) (map[string]string, []byte) {
+	t.Helper()
+	status, hdrs, body := runCurlStatus(t, ctx, stdin, args...)
+	if status != want {
+		t.Fatalf("curl %v status = %d, want %d (body=%q)", args, status, want, body)
+	}
+	return hdrs, body
+}
+
+func curlDownloadOJ(t *testing.T, ctx context.Context, link string) (string, map[string]string) {
+	t.Helper()
+	dlDir := t.TempDir()
+	hdrFile := filepath.Join(t.TempDir(), "hdr.txt")
+	if _, stderr, err := runCurl(t, ctx, nil, dlDir, "-sS", "-f", "-k", "--http1.1", "-D", hdrFile, "-OJ", link); err != nil {
+		t.Fatalf("curl -OJ %s failed: %v\nstderr: %s", link, err, stderr)
+	}
+	rawHdr, err := os.ReadFile(hdrFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dlDir, parseFinalHeaders(string(rawHdr))
+}
+
 func parseFinalHeaders(raw string) map[string]string {
 	out := make(map[string]string)
 	raw = strings.ReplaceAll(raw, "\r\n", "\n")
 	blocks := strings.Split(strings.TrimSpace(raw), "\n\n")
-	if len(blocks) == 0 {
-		return out
-	}
-	last := blocks[len(blocks)-1]
-	for _, line := range strings.Split(last, "\n")[1:] {
-		k, v, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
+	for _, line := range strings.Split(blocks[len(blocks)-1], "\n")[1:] {
+		if k, v, ok := strings.Cut(line, ":"); ok {
+			out[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
 		}
-		out[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
 	}
 	return out
 }
@@ -575,10 +518,8 @@ func writeRandomFile(t *testing.T, path string, size int64) string {
 		t.Fatalf("create %s: %v", path, err)
 	}
 	defer f.Close()
-
 	h := sha256.New()
-	w := io.MultiWriter(f, h)
-	if _, err := io.CopyN(w, rand.Reader, size); err != nil {
+	if _, err := io.CopyN(io.MultiWriter(f, h), rand.Reader, size); err != nil {
 		t.Fatalf("write random file %s: %v", path, err)
 	}
 	if err := f.Close(); err != nil {
