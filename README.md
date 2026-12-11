@@ -69,9 +69,7 @@ Each option is a flag and an environment variable; the flag wins. Sizes accept b
 Logs go to stderr and contain request metadata only: method, ID, whether a namespace was used,
 bytes, duration, status and client IP.
 
-## Reverse proxy
-
-### nginx
+## Reverse proxy (nginx)
 
 nginx must stream the request body to pipebin and speak HTTP/2 to it; with HTTP/1.1 to the upstream,
 nginx stalls or drops uploads that receive the link before the body is sent. The proxy and client
@@ -99,20 +97,6 @@ directives from `proxy_http_version` to `client_body_timeout` in its `extraConfi
 directives come from the recommended settings. The location's `proxy_http_version 2` overrides the
 `1.1` that other settings may set at the server level, and HTTP/2 between clients and nginx is not
 required.
-
-### Caddy
-
-```caddyfile
-pipe.example {
-    reverse_proxy 127.0.0.1:8080 {
-        flush_interval -1
-    }
-}
-```
-
-Measured with Caddy 2.11.9: file uploads, large uploads with backpressure and early links work.
-An uploader that waited 70 s for a downloader got a truncated response (curl exit 18) although the
-download completed; the nginx setup above does not have this problem.
 
 ## Building
 
